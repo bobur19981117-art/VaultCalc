@@ -5,11 +5,13 @@ import time
 import asyncio
 import uvicorn
 import logging
+from collections import deque
 from contextlib import asynccontextmanager
 from fastapi import FastAPI, Request
 from fastapi.responses import JSONResponse
 from telethon import TelegramClient, events
 from telethon.sessions import StringSession
+from telethon.tl.types import DocumentAttributeVideo
 
 # ==========================================================
 # LOGGING SOZLAMASI (maxfiy ma'lumot logga chiqmasin)
@@ -66,11 +68,56 @@ DEFAULT_CONFIG = {
             {"id": 7820432591, "name": "Onam", "username": ""},
             {"id": 8909974827, "name": "Baxodir", "username": "bahodir7975"},
             {"id": 1041716231, "name": "OTABEK", "username": ""},
-            {"id": 6377510094, "name": "Otajonim", "username": ""}
+            {"id": 6377510094, "name": "Otajonim", "username": ""},
+            {"id": None, "name": "Kinomanku Bot", "username": "Kinomankubot"}
         ],
         "include_all_allowed": False
     }
 }
+
+VIDEO_EXTENSIONS = (".mp4", ".mkv", ".mov", ".avi", ".webm", ".m4v", ".3gp", ".flv", ".ts")
+_forwarded_media_keys = deque(maxlen=500)
+_forward_locks = {}
+
+
+def _get_forward_lock():
+    """Joriy asyncio event loop uchun yagona forward lock qaytaradi."""
+    loop = asyncio.get_running_loop()
+    lock = _forward_locks.get(loop)
+    if lock is None:
+        lock = asyncio.Lock()
+        _forward_locks[loop] = lock
+    return lock
+
+
+def normalize_username(username):
+    """Telegram username ni taqqoslash uchun standart ko'rinishga keltiradi."""
+    return (username or "").strip().lstrip("@").lower()
+
+
+def matches_allowed_entry(entry, user_id=None, username=None):
+    """Kontakt yoki bot yozuvi ID yoki username bo'yicha mos kelishini tekshiradi."""
+    if user_id is not None and entry.get("id") == user_id:
+        return True
+    norm_target = normalize_username(username)
+    norm_entry = normalize_username(entry.get("username"))
+    return bool(norm_target and norm_entry and norm_target == norm_entry)
+
+
+def find_allowed_entry(entries, user_id=None, username=None):
+    """Ro'yxatdan ID yoki username bo'yicha birinchi mos yozuvni topadi."""
+    for entry in entries:
+        if matches_allowed_entry(entry, user_id=user_id, username=username):
+            return entry
+    return None
+
+
+def get_entity_display_name(entity):
+    """Foydalanuvchi yoki botning to'liq ismini qaytaradi."""
+    first = getattr(entity, "first_name", "") or ""
+    last = getattr(entity, "last_name", "") or ""
+    title = getattr(entity, "title", "") or ""
+    return f"{first} {last}".strip() or title or getattr(entity, "username", None) or str(entity.id)
 
 def load_config():
     if not os.path.exists(CONFIG_FILE):
@@ -129,6 +176,43 @@ async def keep_alive_loop():
 # ==========================================================
 # TELETHON: QAYTA ULANISH BILAN ISHGA TUSHIRISH
 # ==========================================================
+async def resolve_album_target(channel_id):
+    """Albom kanali entity'sini keshdan yoki barcha dialoglardan topadi."""
+    try:
+        return await client.get_entity(channel_id)
+    except Exception:
+        async for dialog in client.iter_dialogs(limit=None):
+            if dialog.id == channel_id:
+                return dialog.entity
+        return channel_id
+
+
+async def preload_album_entities():
+    """Startup vaqtida albom kanali va username orqali qo'shilgan bot/kontakt ID larini keshlaydi."""
+    cfg = load_config()
+    album_cfg = cfg.get("album_settings", {})
+    ch_id = album_cfg.get("channel_id", -1004342721043)
+    try:
+        await resolve_album_target(ch_id)
+    except Exception as e:
+        logger.warning(f"Albom kanalini oldindan yuklashda ogohlantirish: {e}")
+
+    changed = False
+    for entry in album_cfg.get("allowed_users", []):
+        if entry.get("id") is None and entry.get("username"):
+            try:
+                ent = await client.get_entity(entry["username"])
+                entry["id"] = ent.id
+                entry["name"] = entry.get("name") or get_entity_display_name(ent)
+                if getattr(ent, "username", None):
+                    entry["username"] = ent.username
+                changed = True
+            except Exception as e:
+                logger.warning(f"Username ({entry.get('username')}) ID sini aniqlashda xato: {e}")
+    if changed:
+        save_config(cfg)
+
+
 async def start_telethon():
     """Telethon ni ishga tushiradi. Xato bo'lsa log yozadi."""
     try:
@@ -137,6 +221,7 @@ async def start_telethon():
         me = await client.get_me()
         # Xavfsizlik: SESSION_STRING ni logga chiqarmaymiz
         logger.info(f"✅ Telethon muvaffaqiyatli ulandi: {me.first_name} (id={me.id})")
+        await preload_album_entities()
     except Exception as e:
         logger.error(f"❌ Telethon ulanishda xato: {e}")
         raise
@@ -145,28 +230,47 @@ async def start_telethon():
 # MEDIA TEKSHIRUVI
 # ==========================================================
 def check_media_type(message):
-    is_photo = bool(message.photo)
+    is_photo = bool(getattr(message, 'photo', False))
     is_video_note = False
     is_video = False
     is_voice = bool(getattr(message, 'voice', False))
     is_audio = bool(getattr(message, 'audio', False))
+    is_sticker = False
+    is_animated = bool(getattr(message, 'gif', False))
+    file_name = ""
+    mime_type = ""
 
     if getattr(message, 'video_note', False):
         is_video_note = True
-    elif message.media and hasattr(message.media, 'document'):
-        doc = message.media.document
-        for attr in getattr(doc, 'attributes', []):
-            if attr.__class__.__name__ == 'DocumentAttributeVideo':
+
+    doc = getattr(getattr(message, 'media', None), 'document', None)
+    if doc:
+        mime_type = (getattr(doc, 'mime_type', '') or '').lower()
+        for attr in getattr(doc, 'attributes', []) or []:
+            attr_name = attr.__class__.__name__
+            if attr_name == 'DocumentAttributeSticker':
+                is_sticker = True
+            elif attr_name == 'DocumentAttributeAnimated':
+                is_animated = True
+            elif attr_name == 'DocumentAttributeFilename':
+                file_name = (getattr(attr, 'file_name', '') or '').lower()
+            elif attr_name == 'DocumentAttributeVideo':
                 if getattr(attr, 'round_message', False):
                     is_video_note = True
-                else:
+                elif not is_sticker and not is_animated:
                     is_video = True
 
-    if not is_video_note and bool(message.video) and not is_voice and not is_audio:
-        is_video = True
+    if is_sticker or is_animated:
+        is_video = False
+
+    if not is_video_note and not is_sticker and not is_animated and not is_voice and not is_audio:
+        if bool(getattr(message, 'video', False)):
+            is_video = True
+        elif mime_type.startswith("video/") or file_name.endswith(VIDEO_EXTENSIONS):
+            is_video = True
 
     ttl_seconds = None
-    if message.media:
+    if getattr(message, 'media', None):
         ttl_seconds = getattr(message.media, 'ttl_seconds', None)
     if not ttl_seconds:
         ttl_seconds = getattr(message, 'ttl_period', None)
@@ -174,12 +278,85 @@ def check_media_type(message):
     is_view_once = bool(ttl_seconds)
     return is_photo, is_video, is_video_note, is_view_once, ttl_seconds
 
+
+def get_message_media_key(message):
+    """Xabar va uning media identifikatori bo'yicha takrorlanmas kalit qaytaradi."""
+    media = getattr(message, "media", None)
+    media_id = None
+    if getattr(media, "document", None):
+        media_id = ("doc", media.document.id)
+    elif getattr(media, "photo", None):
+        media_id = ("photo", media.photo.id)
+    return (getattr(message, "chat_id", None), getattr(message, "id", None), media_id)
+
+
+def _extract_video_send_kwargs(message, is_video, is_video_note):
+    """Qayta yuklashda video o'lchami va davomiyligini saqlab qolish uchun atributlar tayyorlaydi."""
+    if is_video_note:
+        return {"video_note": True}
+    if not is_video:
+        return {}
+
+    kwargs = {"video_note": False, "supports_streaming": True}
+    doc = getattr(getattr(message, "media", None), "document", None)
+    if doc:
+        for attr in getattr(doc, "attributes", []) or []:
+            if attr.__class__.__name__ == "DocumentAttributeVideo":
+                kwargs["attributes"] = [
+                    DocumentAttributeVideo(
+                        duration=getattr(attr, "duration", 0) or 0,
+                        w=getattr(attr, "w", 0) or 0,
+                        h=getattr(attr, "h", 0) or 0,
+                        round_message=False,
+                        supports_streaming=True,
+                    )
+                ]
+                break
+    return kwargs
+
+
+async def _send_downloaded_media(target, message, temp_dir, prefix, is_video, is_video_note, caption=None):
+    """Media faylni vaqtincha yuklab olib, kanalga mustaqil fayl sifatida yuboradi."""
+    temp_file = os.path.join(temp_dir, f"{prefix}_{int(time.time())}_{message.id}")
+    downloaded = await client.download_media(message, file=temp_file)
+    if not downloaded or not os.path.exists(downloaded):
+        return False
+
+    thumb_path = None
+    try:
+        send_kwargs = _extract_video_send_kwargs(message, is_video, is_video_note)
+        if caption and not is_video_note:
+            send_kwargs["caption"] = caption[:1024]
+
+        doc = getattr(getattr(message, "media", None), "document", None)
+        if is_video and not is_video_note and doc and getattr(doc, "thumbs", None):
+            try:
+                thumb_base = os.path.join(temp_dir, f"thumb_{int(time.time())}_{message.id}.jpg")
+                thumb_path = await client.download_media(message, file=thumb_base, thumb=-1)
+                if thumb_path and os.path.exists(thumb_path):
+                    send_kwargs["thumb"] = thumb_path
+            except Exception:
+                thumb_path = None
+
+        await client.send_file(target, downloaded, **send_kwargs)
+        return True
+    finally:
+        for path in (downloaded, thumb_path):
+            if path and os.path.exists(path):
+                try:
+                    os.remove(path)
+                except Exception:
+                    pass
+
+
 # ==========================================================
 # ALBOMGA UZATISH
 # ==========================================================
-async def forward_to_album(event, sender, channel_id):
-    is_photo, is_video, is_video_note, is_view_once, ttl_seconds = check_media_type(event.message)
-    sender_name = f"{sender.first_name or ''} {sender.last_name or ''}".strip() or str(sender.id)
+async def forward_to_album(event, sender, channel_id, media_key=None):
+    msg_obj = getattr(event, "message", None)
+    message = msg_obj if hasattr(msg_obj, "id") else event
+    is_photo, is_video, is_video_note, is_view_once, ttl_seconds = check_media_type(message)
+    sender_name = get_entity_display_name(sender)
 
     if is_video_note:
         media_name = "dumaloq video xabar (krujok)"
@@ -193,97 +370,108 @@ async def forward_to_album(event, sender, channel_id):
     tag = f" ⏱ [Bir martalik / View Once ({ttl_seconds}s)]" if is_view_once else ""
 
     try:
-        try:
-            target = await client.get_entity(channel_id)
-        except Exception:
-            target = None
-            async for dialog in client.iter_dialogs(limit=50):
-                if dialog.id == channel_id:
-                    target = dialog.entity
-                    break
-            if not target:
-                target = channel_id
+        async with _get_forward_lock():
+            target = await resolve_album_target(channel_id)
+            temp_dir = os.path.join(BASE_DIR, "temp_downloads")
+            os.makedirs(temp_dir, exist_ok=True)
 
-        temp_dir = os.path.join(BASE_DIR, "temp_downloads")
-        os.makedirs(temp_dir, exist_ok=True)
-
-        if is_view_once:
-            temp_file = os.path.join(temp_dir, f"viewonce_{int(time.time())}_{event.id}")
-            downloaded = await client.download_media(event.message, file=temp_file)
-            if downloaded and os.path.exists(downloaded):
-                try:
-                    caption = f"⏱ [Bir martalik {media_name}] {sender_name} dan"
-                    if is_video_note:
-                        await client.send_file(target, downloaded, video_note=True)
-                    elif is_video:
-                        await client.send_file(target, downloaded, video_note=False, caption=caption)
-                    else:
-                        await client.send_file(target, downloaded, caption=caption)
+            if is_view_once:
+                caption = f"⏱ [Bir martalik {media_name}] {sender_name} dan"
+                if await _send_downloaded_media(
+                    target, message, temp_dir, "viewonce", is_video, is_video_note, caption=caption
+                ):
                     logger.info(f"🔥 [МОЙ АЛЬБОМ] BIR MARTALIK {media_name} saqlandi! ({sender_name})")
-                finally:
-                    if os.path.exists(downloaded):
-                        try:
-                            os.remove(downloaded)
-                        except Exception:
-                            pass
-                return
+                    return True
 
-        try:
-            await client.forward_messages(target, event.message)
-            logger.info(f"✅ [МОЙ АЛЬБОМ] {sender_name} dan {media_name}{tag} uzatildi.")
-        except Exception as forward_err:
-            logger.warning(f"⚠️ Forward taqiqlangan ({forward_err}), yuklab yuborilmoqda...")
-            temp_file = os.path.join(temp_dir, f"media_{int(time.time())}_{event.id}")
-            downloaded = await client.download_media(event.message, file=temp_file)
-            if downloaded and os.path.exists(downloaded):
-                try:
-                    if is_video_note:
-                        await client.send_file(target, downloaded, video_note=True)
-                    elif is_video:
-                        await client.send_file(target, downloaded, video_note=False)
-                    else:
-                        await client.send_file(target, downloaded)
+            try:
+                await client.forward_messages(target, message)
+                logger.info(f"✅ [МОЙ АЛЬБОМ] {sender_name} dan {media_name}{tag} uzatildi.")
+                return True
+            except Exception as forward_err:
+                logger.warning(f"⚠️ Forward taqiqlangan ({forward_err}), yuklab yuborilmoqda...")
+                caption = getattr(message, "message", None) or None
+                if await _send_downloaded_media(
+                    target, message, temp_dir, "media", is_video, is_video_note, caption=caption
+                ):
                     logger.info(f"✅ [МОЙ АЛЬБОМ] {sender_name} dan {media_name} yuklandi.")
-                finally:
-                    if os.path.exists(downloaded):
-                        try:
-                            os.remove(downloaded)
-                        except Exception:
-                            pass
-            else:
-                raise forward_err
+                    return True
+                else:
+                    raise forward_err
 
     except Exception as e:
+        if media_key is not None:
+            try:
+                _forwarded_media_keys.remove(media_key)
+            except ValueError:
+                pass
         logger.error(f"❌ [МОЙ АЛЬБОМ] Xatolik: {e}")
+        return False
+
 
 # ==========================================================
 # TELETHON HANDLERLARI
 # ==========================================================
-@client.on(events.NewMessage(incoming=True))
-async def incoming_messages_handler(event):
+async def handle_incoming_album_media(event):
     if not event.is_private:
         return
 
     sender = await event.get_sender()
-    if not sender or getattr(sender, 'bot', False) or getattr(sender, 'is_self', False):
+    if not sender:
+        try:
+            sender = await event.get_chat()
+        except Exception:
+            sender = None
+    # Eslatma: ruxsat berilgan botlar (masalan, @Kinomankubot) ham o'tishi uchun sender.bot bloklanmaydi
+    if not sender or getattr(sender, 'is_self', False):
         return
 
     cfg = load_config()
     album_cfg = cfg.get("album_settings", {})
-    if album_cfg.get("enabled", True):
-        album_allowed = album_cfg.get("allowed_users", [])
-        is_album_allowed = any(u.get("id") == sender.id for u in album_allowed)
-        if not is_album_allowed and sender.username:
-            is_album_allowed = any(
-                u.get("username", "").lower() == sender.username.lower()
-                for u in album_allowed
-            )
+    if not album_cfg.get("enabled", True):
+        return
 
-        if is_album_allowed:
-            is_photo, is_video, is_video_note, _, _ = check_media_type(event.message)
-            if is_photo or is_video or is_video_note:
-                ch_id = album_cfg.get("channel_id", -1004342721043)
-                asyncio.create_task(forward_to_album(event, sender, ch_id))
+    sender_id = getattr(sender, "id", None)
+    sender_username = getattr(sender, "username", None)
+
+    album_allowed = album_cfg.get("allowed_users", [])
+    matched_entry = find_allowed_entry(album_allowed, user_id=sender_id, username=sender_username)
+
+    if not matched_entry and album_cfg.get("include_all_allowed", False):
+        matched_entry = find_allowed_entry(cfg.get("allowed_users", []), user_id=sender_id, username=sender_username)
+
+    if not matched_entry:
+        return
+
+    # Agar avval faqat username orqali qo'shilgan bo'lsa, haqiqiy ID sini saqlab qo'yamiz
+    if matched_entry.get("id") is None and sender_id is not None:
+        matched_entry["id"] = sender_id
+        if sender_username:
+            matched_entry["username"] = sender_username
+        save_config(cfg)
+
+    is_photo, is_video, is_video_note, _, _ = check_media_type(event.message)
+    if not (is_photo or is_video or is_video_note):
+        return
+
+    media_key = get_message_media_key(event.message)
+    if media_key in _forwarded_media_keys:
+        return
+    _forwarded_media_keys.append(media_key)
+
+    ch_id = album_cfg.get("channel_id", -1004342721043)
+    asyncio.create_task(forward_to_album(event, sender, ch_id, media_key=media_key))
+
+
+@client.on(events.NewMessage(incoming=True))
+async def incoming_messages_handler(event):
+    await handle_incoming_album_media(event)
+
+
+@client.on(events.MessageEdited(incoming=True))
+async def edited_messages_handler(event):
+    # Ba'zi botlar avval "Yuklanmoqda..." yuborib, keyin xabarni videoga tahrirlaydi (editMessageMedia)
+    await handle_incoming_album_media(event)
+
 
 @client.on(events.NewMessage(outgoing=True))
 async def outgoing_handler(event):
@@ -343,28 +531,51 @@ async def outgoing_handler(event):
         album_cfg = cfg.setdefault("album_settings", DEFAULT_CONFIG["album_settings"])
         album_allowed = album_cfg.setdefault("allowed_users", [])
 
-        if action in ["ruxsat", "start", "allow", "yoq", "qosh"]:
-            target_user = None
+        async def resolve_command_target():
             if subarg:
-                try:
-                    target_user = await client.get_entity(int(subarg) if subarg.isdigit() else subarg)
-                except Exception:
-                    await respond(f"❌ Foydalanuvchi topilmadi: `{subarg}`", auto_delete=True, delay=4)
-                    return
-            else:
-                if event.is_private and not is_saved:
-                    target_user = await event.get_chat()
+                return await client.get_entity(int(subarg) if subarg.isdigit() else subarg)
+            if event.is_private and not is_saved:
+                return await event.get_chat()
+            reply_msg = await event.get_reply_message()
+            if reply_msg:
+                if reply_msg.forward and reply_msg.forward.sender_id:
+                    try:
+                        return await client.get_entity(reply_msg.forward.sender_id)
+                    except Exception:
+                        pass
+                return await reply_msg.get_sender()
+            return None
+
+        if action in ["ruxsat", "start", "allow", "yoq", "qosh"]:
+            try:
+                target_user = await resolve_command_target()
+            except Exception:
+                await respond(f"❌ Foydalanuvchi topilmadi: `{subarg}`", auto_delete=True, delay=4)
+                return
 
             if not target_user or getattr(target_user, 'is_self', False):
-                await respond("ℹ️ Kontakt chatida turib `agent ruxsat` deb yozing.", auto_delete=True, delay=4)
+                await respond("ℹ️ Kontakt yoki bot chatida turib `agent ruxsat` deb yozing.", auto_delete=True, delay=4)
                 return
 
-            name = f"{target_user.first_name or ''} {target_user.last_name or ''}".strip() or "Noma'lum"
-            if any(u.get("id") == target_user.id for u in album_allowed):
-                await respond(f"ℹ️ **{name}** allaqachon ro'yxatda bor.", auto_delete=True, delay=4)
+            name = get_entity_display_name(target_user)
+            target_username = getattr(target_user, "username", "") or ""
+            existing = find_allowed_entry(album_allowed, user_id=target_user.id, username=target_username)
+            if existing:
+                if existing.get("id") is None:
+                    existing["id"] = target_user.id
+                    existing["name"] = existing.get("name") or name
+                    if target_username:
+                        existing["username"] = target_username
+                    save_config(cfg)
+                    await respond(
+                        f"✅ **Ruxsat faollashtirildi!**\n👤 {name} dan video, rasm va krujoklar **МОЙ АЛЬБОМ**ga uzatiladi.",
+                        auto_delete=True, delay=4
+                    )
+                else:
+                    await respond(f"ℹ️ **{name}** allaqachon ro'yxatda bor.", auto_delete=True, delay=4)
                 return
 
-            album_allowed.append({"id": target_user.id, "name": name, "username": target_user.username or ""})
+            album_allowed.append({"id": target_user.id, "name": name, "username": target_username})
             save_config(cfg)
             await respond(
                 f"✅ **Ruxsat berildi!**\n👤 {name} dan video, rasm va krujoklar **МОЙ АЛЬБОМ**ga uzatiladi.",
@@ -372,22 +583,62 @@ async def outgoing_handler(event):
             )
 
         elif action in ["stop", "toxtat", "to'xtat", "ochir", "o'chir"]:
-            target_user = None
-            if event.is_private and not is_saved:
-                target_user = await event.get_chat()
+            try:
+                target_user = await resolve_command_target()
+            except Exception:
+                target_user = None
 
             if not target_user or getattr(target_user, 'is_self', False):
-                await respond("ℹ️ Kontakt chatida turib `agent stop` deb yozing.", auto_delete=True, delay=4)
+                await respond("ℹ️ Kontakt yoki bot chatida turib `agent stop` deb yozing.", auto_delete=True, delay=4)
                 return
 
-            name = f"{target_user.first_name or ''} {target_user.last_name or ''}".strip() or "Noma'lum"
-            new_allowed = [u for u in album_allowed if u.get("id") != target_user.id]
-            album_cfg["allowed_users"] = new_allowed
-            save_config(cfg)
-            await respond(
-                f"🛑 **Agent to'xtatildi!**\n👤 {name} dan media uzatish to'xtatildi.",
-                auto_delete=True, delay=4
-            )
+            name = get_entity_display_name(target_user)
+            target_username = getattr(target_user, "username", "") or ""
+            new_allowed = [
+                u for u in album_allowed
+                if not matches_allowed_entry(u, user_id=target_user.id, username=target_username)
+            ]
+            if len(new_allowed) == len(album_allowed):
+                await respond(f"ℹ️ **{name}** ruxsat berilganlar ro'yxatida topilmadi.", auto_delete=True, delay=4)
+            else:
+                album_cfg["allowed_users"] = new_allowed
+                save_config(cfg)
+                await respond(
+                    f"🛑 **Agent to'xtatildi!**\n👤 {name} dan media uzatish to'xtatildi.",
+                    auto_delete=True, delay=4
+                )
+
+        elif action in ["uzat", "saqla", "save", "forward"]:
+            reply_msg = await event.get_reply_message()
+            if not reply_msg:
+                await respond("ℹ️ Biror video yoki rasmga **reply** qilib `agent uzat` deb yozing.", auto_delete=True, delay=4)
+                return
+            is_photo, is_video, is_video_note, _, _ = check_media_type(reply_msg)
+            if not (is_photo or is_video or is_video_note):
+                await respond("ℹ️ Reply qilingan xabarda video, rasm yoki krujok topilmadi.", auto_delete=True, delay=4)
+                return
+            sender = await reply_msg.get_sender() or await event.get_chat()
+            ch_id = album_cfg.get("channel_id", -1004342721043)
+            ok = await forward_to_album(reply_msg, sender, ch_id)
+            if ok:
+                await respond("✅ **МОЙ АЛЬБОМ** kanaliga uzatildi!", auto_delete=True, delay=4)
+            else:
+                await respond("❌ Kanalga uzatishda xatolik yuz berdi.", auto_delete=True, delay=4)
+
+        elif action in ["holat", "status", "info"]:
+            if event.is_private and not is_saved:
+                target_user = await event.get_chat()
+                name = get_entity_display_name(target_user)
+                entry = find_allowed_entry(
+                    album_allowed,
+                    user_id=target_user.id,
+                    username=getattr(target_user, "username", None),
+                )
+                st = "🟢 Ruxsat berilgan" if entry else "🔴 Ruxsat yo'q"
+                await respond(f"ℹ️ **{name}** uchun albom holati: {st}\nKanal: МОЙ АЛЬБОМ", auto_delete=True, delay=4)
+            else:
+                status_str = "🟢 Yoniq" if album_cfg.get("enabled", True) else "🔴 O'chiq"
+                await respond(f"ℹ️ Albom holati: {status_str} ({len(album_allowed)} ta kontakt/bot ruxsatli)", auto_delete=True, delay=4)
 
         elif action in ["jadval", "royxat", "ro'yxat", "list"]:
             status_str = "🟢 Yoniq" if album_cfg.get("enabled", True) else "🔴 O'chiq"
@@ -398,18 +649,21 @@ async def outgoing_handler(event):
             else:
                 for idx, u in enumerate(album_allowed, 1):
                     uname = f"@{u['username']}" if u.get('username') else "yo'q"
-                    msg += f"{idx}. **{u.get('name', 'Noma`lum')}** ({uname}) — `{u.get('id')}`\n"
-                msg += f"\nJami: {len(album_allowed)} ta kontakt"
+                    uid = u.get('id') if u.get('id') is not None else "avto-aniqlanadi"
+                    msg += f"{idx}. **{u.get('name', 'Noma`lum')}** ({uname}) — `{uid}`\n"
+                msg += f"\nJami: {len(album_allowed)} ta kontakt/bot"
             await respond(msg, auto_delete=True, delay=10)
 
         elif action in ["menyu", "menu", "help"]:
             menu_msg = (
                 "📱 **USERBOT CLOUD (МОЙ АЛЬБОМ) — 24/7 BULUTDA:**\n\n"
-                "• `agent ruxsat` — Kontakt chatida ruxsat berish (4s da o'chadi)\n"
-                "• `agent stop` — Kontakt chatida to'xtatish (4s da o'chadi)\n"
+                "• `agent ruxsat` — Kontakt/bot chatida ruxsat berish (4s da o'chadi)\n"
+                "• `agent stop` — Kontakt/bot chatida to'xtatish (4s da o'chadi)\n"
+                "• `agent uzat` — Reply qilingan video/rasmni darhol kanalga uzatish\n"
+                "• `agent holat` — Shu chatdagi ruxsat holatini tekshirish\n"
                 "• `agent jadval` — Ruxsat berilganlar ro'yxatini ko'rish\n"
                 "• `agent menyu` — Qo'llanmani ko'rish\n"
-                "📌 Faqat Video, Krujok va Rasm uzatiladi (View Once ham qo'llab-quvvatlanadi)."
+                "📌 Faqat Video, Krujok va Rasm uzatiladi (View Once va ruxsatli botlar qo'llab-quvvatlanadi)."
             )
             await respond(menu_msg, auto_delete=True, delay=10)
 

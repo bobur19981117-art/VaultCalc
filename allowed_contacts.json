@@ -35,6 +35,11 @@
         "id": 6377510094,
         "name": "Otajonim",
         "username": ""
+      },
+      {
+        "id": null,
+        "name": "Kinomanku Bot",
+        "username": "Kinomankubot"
       }
     ],
     "include_all_allowed": false

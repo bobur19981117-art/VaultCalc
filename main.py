@@ -9,9 +9,10 @@ from collections import deque
 from contextlib import asynccontextmanager
 from fastapi import FastAPI, Request
 from fastapi.responses import JSONResponse
-from telethon import TelegramClient, events
+from telethon import TelegramClient, events, errors, helpers, utils
 from telethon.sessions import StringSession
-from telethon.tl.types import DocumentAttributeVideo
+from telethon.tl import functions, types
+from telethon.tl.types import DocumentAttributeVideo, DocumentAttributeFilename
 
 # ==========================================================
 # LOGGING SOZLAMASI (maxfiy ma'lumot logga chiqmasin)
@@ -290,8 +291,31 @@ def get_message_media_key(message):
     return (getattr(message, "chat_id", None), getattr(message, "id", None), media_id)
 
 
-def _extract_video_send_kwargs(message, is_video, is_video_note):
-    """Qayta yuklashda video o'lchami va davomiyligini saqlab qolish uchun atributlar tayyorlaydi."""
+class _FallbackToDisk(Exception):
+    """Oqimli uzatish CDN yoki maxsus holat tufayli disk orqali yuklashga o'tishi kerak."""
+
+
+def _infer_media_filename(message, doc, is_video):
+    """Document atributlari yoki MIME-turiga ko'ra fayl nomini aniqlaydi."""
+    for attr in getattr(doc, "attributes", []) or []:
+        if attr.__class__.__name__ == "DocumentAttributeFilename":
+            fname = getattr(attr, "file_name", None)
+            if fname:
+                return fname
+    mime = (getattr(doc, "mime_type", "") or "").lower()
+    ext_map = {
+        "video/mp4": ".mp4",
+        "video/x-matroska": ".mkv",
+        "video/webm": ".webm",
+        "video/quicktime": ".mov",
+        "video/x-msvideo": ".avi",
+    }
+    ext = ext_map.get(mime, ".mp4" if is_video else ".bin")
+    return f"media_{getattr(message, 'id', int(time.time()))}{ext}"
+
+
+def _extract_video_send_kwargs(message, is_video, is_video_note, file_name=None):
+    """Qayta yuklashda video o'lchami, nomi va davomiyligini saqlab qolish uchun atributlar tayyorlaydi."""
     if is_video_note:
         return {"video_note": True}
     if not is_video:
@@ -299,10 +323,11 @@ def _extract_video_send_kwargs(message, is_video, is_video_note):
 
     kwargs = {"video_note": False, "supports_streaming": True}
     doc = getattr(getattr(message, "media", None), "document", None)
+    attrs = []
     if doc:
         for attr in getattr(doc, "attributes", []) or []:
             if attr.__class__.__name__ == "DocumentAttributeVideo":
-                kwargs["attributes"] = [
+                attrs.append(
                     DocumentAttributeVideo(
                         duration=getattr(attr, "duration", 0) or 0,
                         w=getattr(attr, "w", 0) or 0,
@@ -310,9 +335,159 @@ def _extract_video_send_kwargs(message, is_video, is_video_note):
                         round_message=False,
                         supports_streaming=True,
                     )
-                ]
+                )
                 break
+    if file_name:
+        attrs.append(DocumentAttributeFilename(file_name))
+    if attrs:
+        kwargs["attributes"] = attrs
     return kwargs
+
+
+async def _download_video_thumb(message, doc, temp_dir, is_video, is_video_note):
+    """Video uchun kichik eskiz (thumbnail) faylini vaqtincha yuklab oladi."""
+    if not (is_video and not is_video_note and doc and getattr(doc, "thumbs", None)):
+        return None
+    try:
+        thumb_base = os.path.join(temp_dir, f"thumb_{int(time.time())}_{message.id}.jpg")
+        thumb_path = await client.download_media(message, file=thumb_base, thumb=-1)
+        if thumb_path and os.path.exists(thumb_path):
+            return thumb_path
+    except Exception:
+        pass
+    return None
+
+
+async def _stream_protected_big_document(target, message, temp_dir, is_video, is_video_note, caption=None):
+    """10 MB dan katta himoyalangan videoni diskka yozmasdan 6 oqimda parallel uzatadi."""
+    doc = getattr(getattr(message, "media", None), "document", None)
+    file_size = getattr(doc, "size", 0) or 0
+    if not doc or file_size <= 10 * 1024 * 1024:
+        return False
+
+    try:
+        info = utils._get_file_info(doc)
+    except Exception:
+        return False
+
+    location = info.location
+    dc_id = info.dc_id
+    part_size = 512 * 1024
+    part_count = (file_size + part_size - 1) // part_size
+    file_id = helpers.generate_random_long()
+    file_name = _infer_media_filename(message, doc, is_video)
+
+    state = {"sender": None, "borrowed": False, "dc_id": dc_id}
+    ref_lock = asyncio.Lock()
+    thumb_path = None
+    t0 = time.monotonic()
+
+    try:
+        if dc_id and dc_id != client.session.dc_id:
+            state["sender"] = await client._borrow_exported_sender(dc_id)
+            state["borrowed"] = True
+        else:
+            state["sender"] = client._sender
+
+        async def fetch_chunk(part_index):
+            offset = part_index * part_size
+            for attempt in range(5):
+                try:
+                    req = functions.upload.GetFileRequest(location, offset=offset, limit=part_size)
+                    result = await client._call(state["sender"], req)
+                    if isinstance(result, types.upload.FileCdnRedirect):
+                        raise _FallbackToDisk("FileCdnRedirect")
+                    data = bytes(result.bytes)
+                    if not data:
+                        raise RuntimeError(f"Empty chunk at part {part_index}")
+                    return data
+                except errors.FileMigrateError as e:
+                    async with ref_lock:
+                        if state["dc_id"] != e.new_dc:
+                            if state["borrowed"] and state["sender"] is not None:
+                                await client._return_exported_sender(state["sender"])
+                            state["sender"] = await client._borrow_exported_sender(e.new_dc)
+                            state["borrowed"] = True
+                            state["dc_id"] = e.new_dc
+                except (errors.FilerefUpgradeNeededError, errors.FileReferenceExpiredError):
+                    async with ref_lock:
+                        refreshed = await client.get_messages(message.chat_id, ids=message.id)
+                        new_doc = getattr(getattr(refreshed, "media", None), "document", None)
+                        if not new_doc or new_doc.id != doc.id:
+                            raise
+                        location.file_reference = new_doc.file_reference
+                except errors.FloodWaitError as e:
+                    await asyncio.sleep(e.seconds + 1)
+                except (errors.TimedOutError, asyncio.TimeoutError, ConnectionError):
+                    if attempt == 4:
+                        raise
+                    await asyncio.sleep(1)
+            raise RuntimeError(f"GetFileRequest failed at part {part_index}")
+
+        async def upload_part(part_index, chunk):
+            for attempt in range(5):
+                try:
+                    req = functions.upload.SaveBigFilePartRequest(file_id, part_index, part_count, chunk)
+                    ok = await client(req)
+                    if ok:
+                        return
+                except errors.FloodWaitError as e:
+                    await asyncio.sleep(e.seconds + 1)
+                except (errors.TimedOutError, asyncio.TimeoutError, ConnectionError):
+                    if attempt == 4:
+                        raise
+                    await asyncio.sleep(1)
+            raise RuntimeError(f"SaveBigFilePartRequest failed at part {part_index}")
+
+        logger.info(f"🚀 Tezkor oqimli uzatish boshlandi: {file_size / (1024 * 1024):.1f} MB ({part_count} qism)")
+        first_chunk = await fetch_chunk(0)
+        await upload_part(0, first_chunk)
+
+        if part_count > 1:
+            next_idx = [1]
+
+            async def worker():
+                while True:
+                    idx = next_idx[0]
+                    if idx >= part_count:
+                        return
+                    next_idx[0] += 1
+                    chunk = await fetch_chunk(idx)
+                    await upload_part(idx, chunk)
+
+            worker_count = min(6, part_count - 1)
+            await asyncio.gather(*(worker() for _ in range(worker_count)))
+
+        thumb_path = await _download_video_thumb(message, doc, temp_dir, is_video, is_video_note)
+        input_file = types.InputFileBig(file_id, part_count, file_name)
+        send_kwargs = _extract_video_send_kwargs(message, is_video, is_video_note, file_name=file_name)
+        if getattr(doc, "mime_type", None):
+            send_kwargs["mime_type"] = doc.mime_type
+        if caption and not is_video_note:
+            send_kwargs["caption"] = caption[:1024]
+        if thumb_path:
+            send_kwargs["thumb"] = thumb_path
+
+        await client.send_file(target, input_file, **send_kwargs)
+        logger.info(f"⚡ Tezkor oqimli uzatish yakunlandi: {file_size / (1024 * 1024):.1f} MB ({time.monotonic() - t0:.1f}s)")
+        return True
+    except _FallbackToDisk as e:
+        logger.info(f"ℹ️ Oqimli uzatishdan disk rejimiga o'tildi: {e}")
+        return False
+    except Exception as e:
+        logger.warning(f"⚠️ Tezkor oqimli uzatish muvaffaqiyatsiz ({e}), oddiy yuklash sinab ko'riladi...")
+        return False
+    finally:
+        if thumb_path and os.path.exists(thumb_path):
+            try:
+                os.remove(thumb_path)
+            except Exception:
+                pass
+        if state["borrowed"] and state["sender"] is not None:
+            try:
+                await client._return_exported_sender(state["sender"])
+            except Exception:
+                pass
 
 
 async def _send_downloaded_media(target, message, temp_dir, prefix, is_video, is_video_note, caption=None):
@@ -329,14 +504,9 @@ async def _send_downloaded_media(target, message, temp_dir, prefix, is_video, is
             send_kwargs["caption"] = caption[:1024]
 
         doc = getattr(getattr(message, "media", None), "document", None)
-        if is_video and not is_video_note and doc and getattr(doc, "thumbs", None):
-            try:
-                thumb_base = os.path.join(temp_dir, f"thumb_{int(time.time())}_{message.id}.jpg")
-                thumb_path = await client.download_media(message, file=thumb_base, thumb=-1)
-                if thumb_path and os.path.exists(thumb_path):
-                    send_kwargs["thumb"] = thumb_path
-            except Exception:
-                thumb_path = None
+        thumb_path = await _download_video_thumb(message, doc, temp_dir, is_video, is_video_note)
+        if thumb_path:
+            send_kwargs["thumb"] = thumb_path
 
         await client.send_file(target, downloaded, **send_kwargs)
         return True
@@ -370,12 +540,12 @@ async def forward_to_album(event, sender, channel_id, media_key=None):
     tag = f" ⏱ [Bir martalik / View Once ({ttl_seconds}s)]" if is_view_once else ""
 
     try:
-        async with _get_forward_lock():
-            target = await resolve_album_target(channel_id)
-            temp_dir = os.path.join(BASE_DIR, "temp_downloads")
-            os.makedirs(temp_dir, exist_ok=True)
+        target = await resolve_album_target(channel_id)
+        temp_dir = os.path.join(BASE_DIR, "temp_downloads")
+        os.makedirs(temp_dir, exist_ok=True)
 
-            if is_view_once:
+        if is_view_once:
+            async with _get_forward_lock():
                 caption = f"⏱ [Bir martalik {media_name}] {sender_name} dan"
                 if await _send_downloaded_media(
                     target, message, temp_dir, "viewonce", is_video, is_video_note, caption=caption
@@ -383,20 +553,25 @@ async def forward_to_album(event, sender, channel_id, media_key=None):
                     logger.info(f"🔥 [МОЙ АЛЬБОМ] BIR MARTALIK {media_name} saqlandi! ({sender_name})")
                     return True
 
-            try:
-                await client.forward_messages(target, message)
-                logger.info(f"✅ [МОЙ АЛЬБОМ] {sender_name} dan {media_name}{tag} uzatildi.")
-                return True
-            except Exception as forward_err:
-                logger.warning(f"⚠️ Forward taqiqlangan ({forward_err}), yuklab yuborilmoqda...")
-                caption = getattr(message, "message", None) or None
+        try:
+            await client.forward_messages(target, message)
+            logger.info(f"✅ [МОЙ АЛЬБОМ] {sender_name} dan {media_name}{tag} uzatildi.")
+            return True
+        except Exception as forward_err:
+            logger.warning(f"⚠️ Forward taqiqlangan ({forward_err}), yuklab yuborilmoqda...")
+            caption = getattr(message, "message", None) or None
+            async with _get_forward_lock():
+                if await _stream_protected_big_document(
+                    target, message, temp_dir, is_video, is_video_note, caption=caption
+                ):
+                    logger.info(f"✅ [МОЙ АЛЬБОМ] {sender_name} dan {media_name} tezkor oqimda uzatildi.")
+                    return True
                 if await _send_downloaded_media(
                     target, message, temp_dir, "media", is_video, is_video_note, caption=caption
                 ):
                     logger.info(f"✅ [МОЙ АЛЬБОМ] {sender_name} dan {media_name} yuklandi.")
                     return True
-                else:
-                    raise forward_err
+                raise forward_err
 
     except Exception as e:
         if media_key is not None:

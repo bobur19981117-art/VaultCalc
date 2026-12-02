@@ -88,17 +88,24 @@ def get_telegram_credentials():
     return api_id, raw_hash
 
 
+DEVICE_KWARGS = {
+    "device_model": "Samsung SM-S918B",
+    "system_version": "Android 14",
+    "app_version": "11.4.0",
+}
+
+
 def create_client() -> TelegramClient:
     """Telethon mijozini StringSession yoki lokal sessiya bilan yaratadi."""
     api_id, api_hash = get_telegram_credentials()
     session_str = _read_session_string()
     if session_str:
-        return TelegramClient(StringSession(session_str), api_id, api_hash)
+        return TelegramClient(StringSession(session_str), api_id, api_hash, **DEVICE_KWARGS)
     if os.environ.get("PORT") and not os.path.exists(f"{LOCAL_SESSION_BASE}.session"):
         raise RuntimeError(
             "TELEGRAM_STRING_SESSION topilmadi. Bulutda ishga tushirish uchun avval StringSession yarating."
         )
-    return TelegramClient(LOCAL_SESSION_BASE, api_id, api_hash)
+    return TelegramClient(LOCAL_SESSION_BASE, api_id, api_hash, **DEVICE_KWARGS)
 
 
 def get_entity_display_name(entity) -> str:

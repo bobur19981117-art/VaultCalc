@@ -1,0 +1,22 @@
+services:
+  - type: web
+    name: userbot-agent-2
+    runtime: python
+    plan: free
+    buildCommand: pip install -r requirements.txt
+    startCommand: python main.py
+    envVars:
+      - key: PYTHON_VERSION
+        value: "3.11.11"
+      - key: TELEGRAM_API_ID
+        sync: false
+      - key: TELEGRAM_API_HASH
+        sync: false
+      - key: TELEGRAM_STRING_SESSION
+        sync: false
+      - key: ALBUM_TARGET
+        sync: false
+      - key: ALLOWED_CONTACTS_JSON
+        sync: false
+      - key: RENDER_EXTERNAL_URL
+        sync: false

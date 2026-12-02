@@ -1,0 +1,9 @@
+.env
+session_secret.txt
+.pending_auth.json
+allowed_contacts.json
+__pycache__/
+*.session
+*.session-journal
+temp_downloads/
+.pytest_cache/

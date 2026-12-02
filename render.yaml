@@ -20,3 +20,7 @@ services:
         sync: false
       - key: RENDER_EXTERNAL_URL
         sync: false
+      - key: RENDER_API_KEY
+        sync: false
+      - key: RENDER_SERVICE_ID
+        sync: false

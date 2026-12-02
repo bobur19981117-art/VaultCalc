@@ -1,6 +1,9 @@
-"""Telegram Userbot Media Agent (24/7 Cloud + Lokal) — Asosiy server moduli."""
+"""Telegram Userbot Media Agent (24/7 Cloud + Lokal) — Tezkor ko'p oqimli server moduli."""
 
 import asyncio
+import copy
+import hashlib
+import json
 import logging
 import os
 import time
@@ -8,12 +11,15 @@ import urllib.request
 from collections import deque
 from contextlib import asynccontextmanager
 
+import requests
 import uvicorn
 from fastapi import FastAPI, Request
 from fastapi.responses import JSONResponse
 from telethon import TelegramClient, errors, events, helpers, utils
+from telethon.network import MTProtoSender
 from telethon.sessions import StringSession
 from telethon.tl import functions, types
+from telethon.tl.alltlobjects import LAYER
 from telethon.tl.types import DocumentAttributeFilename, DocumentAttributeVideo
 
 from config_utils import (
@@ -40,19 +46,30 @@ SESSION_SECRET_FILE = os.path.join(BASE_DIR, "session_secret.txt")
 LOCAL_SESSION_BASE = os.path.join(BASE_DIR, "agent_session")
 
 VIDEO_EXTENSIONS = (".mp4", ".mkv", ".mov", ".avi", ".webm", ".m4v", ".3gp", ".flv", ".ts")
+MAX_CONCURRENT_TRANSFERS = 2
+SENDER_POOL_SIZE = 3
+STREAM_FETCH_WORKERS = 12
+STREAM_UPLOAD_WORKERS = 12
+STREAM_QUEUE_MAXSIZE = 24
+
 _forwarded_media_keys = deque(maxlen=500)
-_forward_locks = {}
+_transfer_semaphores = {}
+_protected_chats = set()
+_cached_target = {"key": None, "entity": None}
+_self_id = None
+_sender_pool = None
+_render_sync_task = None
 _client = None
 
 
-def _get_forward_lock():
-    """Joriy asyncio event loop uchun yagona forward lock qaytaradi."""
+def _get_transfer_semaphore() -> asyncio.Semaphore:
+    """Joriy event loop uchun parallel media uzatish semaforini qaytaradi."""
     loop = asyncio.get_running_loop()
-    lock = _forward_locks.get(loop)
-    if lock is None:
-        lock = asyncio.Lock()
-        _forward_locks[loop] = lock
-    return lock
+    sem = _transfer_semaphores.get(loop)
+    if sem is None:
+        sem = asyncio.Semaphore(MAX_CONCURRENT_TRANSFERS)
+        _transfer_semaphores[loop] = sem
+    return sem
 
 
 def get_configured_target():
@@ -116,6 +133,146 @@ def get_entity_display_name(entity) -> str:
     return f"{first} {last}".strip() or title or getattr(entity, "username", None) or str(entity.id)
 
 
+def _sync_config_to_render_sync(cfg: dict) -> None:
+    """ALLOWED_CONTACTS_JSON ni Render env var'ga sinxron saqlaydi (fon thread uchun)."""
+    api_key = os.environ.get("RENDER_API_KEY", "").strip()
+    srv_id = os.environ.get("RENDER_SERVICE_ID", "").strip()
+    if not api_key or not srv_id:
+        return
+    try:
+        url = f"https://api.render.com/v1/services/{srv_id}/env-vars/ALLOWED_CONTACTS_JSON"
+        headers = {
+            "Authorization": f"Bearer {api_key}",
+            "Accept": "application/json",
+            "Content-Type": "application/json",
+        }
+        payload = {"value": json.dumps(cfg, ensure_ascii=False)}
+        resp = requests.put(url, headers=headers, json=payload, timeout=15)
+        if resp.status_code not in (200, 201):
+            logger.warning(f"Render config sync ogohlantirish ({resp.status_code}): {resp.text[:160]}")
+    except Exception as e:
+        logger.warning(f"Render config sync xatosi: {e}")
+
+
+def persist_config(cfg: dict) -> None:
+    """Konfiguratsiyani lokal saqlab, Render env'ga fonda sinxronlaydi."""
+    global _render_sync_task
+    save_config(CONFIG_FILE, cfg)
+    if not (os.environ.get("RENDER_API_KEY") and os.environ.get("RENDER_SERVICE_ID")):
+        return
+    try:
+        loop = asyncio.get_running_loop()
+    except RuntimeError:
+        return
+
+    snapshot = copy.deepcopy(cfg)
+    if _render_sync_task and not _render_sync_task.done():
+        _render_sync_task.cancel()
+
+    async def _delayed_sync():
+        await asyncio.sleep(0.5)
+        await loop.run_in_executor(None, _sync_config_to_render_sync, snapshot)
+
+    _render_sync_task = loop.create_task(_delayed_sync())
+
+
+class _MediaSenderPool:
+    """Ko'p oqimli yuklash va jo'natish uchun DC bo'yicha MTProtoSender ulanishlar havzasi."""
+
+    def __init__(self, client: TelegramClient):
+        self.client = client
+        self._pools = {}
+        self._lock = None
+
+    def _get_lock(self) -> asyncio.Lock:
+        if self._lock is None:
+            self._lock = asyncio.Lock()
+        return self._lock
+
+    async def _create_aux_sender(self, dc_id: int) -> MTProtoSender:
+        dc = await self.client._get_dc(dc_id)
+        is_home = dc_id == self.client.session.dc_id
+        auth_key = self.client.session.auth_key if is_home else None
+        sender = MTProtoSender(auth_key, loggers=self.client._log)
+        await sender.connect(
+            self.client._connection(
+                dc.ip_address,
+                dc.port,
+                dc.id,
+                loggers=self.client._log,
+                proxy=self.client._proxy,
+                local_addr=self.client._local_addr,
+            )
+        )
+
+        init_req = copy.copy(self.client._init_request)
+        if is_home:
+            init_req.query = functions.help.GetConfigRequest()
+        else:
+            auth = await self.client(functions.auth.ExportAuthorizationRequest(dc_id))
+            init_req.query = functions.auth.ImportAuthorizationRequest(id=auth.id, bytes=auth.bytes)
+
+        wrapped = functions.InvokeWithLayerRequest(
+            LAYER, functions.InvokeWithoutUpdatesRequest(init_req)
+        )
+        await sender.send(wrapped)
+        return sender
+
+    async def get_senders(self, dc_id: int, count: int = SENDER_POOL_SIZE) -> list:
+        """Ko'rsatilgan DC uchun paralel ishlaydigan ulangan senderlar ro'yxatini qaytaradi."""
+        if not dc_id:
+            dc_id = self.client.session.dc_id
+
+        existing = self._pools.get(dc_id)
+        if existing:
+            healthy = [s for s in existing if s.is_connected()]
+            if healthy:
+                return healthy
+
+        async with self._get_lock():
+            existing = self._pools.get(dc_id)
+            if existing:
+                healthy = [s for s in existing if s.is_connected()]
+                if healthy:
+                    return healthy
+
+            created = []
+            for idx in range(count):
+                try:
+                    sender = await self._create_aux_sender(dc_id)
+                    created.append(sender)
+                except Exception as exc:
+                    logger.warning(f"DC {dc_id} uchun qo'shimcha ulanish #{idx + 1} xatosi: {exc}")
+                    break
+
+            if created:
+                self._pools[dc_id] = created
+                logger.info(f"⚡ DC {dc_id} uchun {len(created)} ta tezkor media kanali ochildi.")
+                return created
+
+        if dc_id == self.client.session.dc_id:
+            return [self.client._sender]
+        borrowed = await self.client._borrow_exported_sender(dc_id)
+        return [borrowed]
+
+    async def close_all(self) -> None:
+        """Barcha qo'shimcha media ulanishlarini yopadi."""
+        for senders in self._pools.values():
+            for sender in senders:
+                try:
+                    await sender.disconnect()
+                except Exception:
+                    pass
+        self._pools.clear()
+
+
+def _get_sender_pool(client: TelegramClient) -> _MediaSenderPool:
+    global _sender_pool
+    if _sender_pool is None or _sender_pool.client is not client:
+        _sender_pool = _MediaSenderPool(client)
+    return _sender_pool
+
+
 async def _resolve_via_invite_link(client: TelegramClient, invite_hash: str):
     """Yopiq Telegram kanal taklif havolasi orqali kanal entity'sini topadi yoki unga qo'shiladi."""
     info = await client(functions.messages.CheckChatInviteRequest(hash=invite_hash))
@@ -134,8 +291,8 @@ async def _resolve_via_invite_link(client: TelegramClient, invite_hash: str):
     return None
 
 
-async def resolve_album_target(client: TelegramClient, target_ref=None):
-    """Kanal ID, @username yoki taklif havolasidan maqsadli kanal entity'sini aniqlaydi."""
+async def resolve_album_target(client: TelegramClient, target_ref=None, force_refresh: bool = False):
+    """Kanal ID, @username yoki taklif havolasidan maqsadli kanal entity'sini kesh bilan aniqlaydi."""
     cfg = load_config(CONFIG_FILE, get_configured_target())
     album_cfg = cfg["album_settings"]
 
@@ -147,11 +304,15 @@ async def resolve_album_target(client: TelegramClient, target_ref=None):
     if effective_ref is None:
         raise RuntimeError("Maqsadli kanal (ALBUM_TARGET) ko'rsatilmagan.")
 
-    # Agar avval havola/username keshlangan bo'lsa, avval ID orqali sinaymiz
+    if not force_refresh and _cached_target["entity"] is not None and _cached_target["key"] == effective_ref:
+        return _cached_target["entity"]
+
     cached_id = album_cfg.get("channel_id")
     if isinstance(effective_ref, str) and cached_id and album_cfg.get("channel_ref") == effective_ref:
         try:
-            return await client.get_entity(cached_id)
+            entity = await client.get_entity(cached_id)
+            _cached_target.update({"key": effective_ref, "entity": entity})
+            return entity
         except Exception:
             pass
 
@@ -162,7 +323,8 @@ async def resolve_album_target(client: TelegramClient, target_ref=None):
             peer_id = utils.get_peer_id(entity)
             album_cfg["channel_id"] = peer_id
             album_cfg["channel_ref"] = effective_ref
-            save_config(CONFIG_FILE, cfg)
+            persist_config(cfg)
+            _cached_target.update({"key": peer_id, "entity": entity})
             return entity
         raise RuntimeError("Taklif havolasi orqali kanalni aniqlab bo'lmadi.")
 
@@ -184,21 +346,30 @@ async def resolve_album_target(client: TelegramClient, target_ref=None):
             album_cfg["channel_id"] = peer_id
             if isinstance(effective_ref, str):
                 album_cfg["channel_ref"] = effective_ref
-            save_config(CONFIG_FILE, cfg)
+            persist_config(cfg)
+        _cached_target.update({"key": peer_id, "entity": entity})
+    else:
+        _cached_target.update({"key": effective_ref, "entity": entity})
 
     return entity
 
 
 async def preload_album_entities(client: TelegramClient):
-    """Startup vaqtida maqsadli kanal va username orqali qo'shilgan kontaktlarni keshlaydi."""
+    """Startup vaqtida maqsadli kanal, sender pool va username kontaktlarni oldindan tayyorlaydi."""
     try:
-        entity = await resolve_album_target(client)
+        entity = await resolve_album_target(client, force_refresh=True)
         if not isinstance(entity, int):
             logger.info(
                 f"🎯 Maqsadli kanal ulandi: {get_entity_display_name(entity)} (id={utils.get_peer_id(entity)})"
             )
     except Exception as e:
         logger.warning(f"Maqsadli kanalni oldindan yuklashda ogohlantirish: {e}")
+
+    # Home DC uchun tezkor upload ulanishlarini oldindan ochib qo'yamiz
+    try:
+        await _get_sender_pool(client).get_senders(client.session.dc_id, count=SENDER_POOL_SIZE)
+    except Exception as e:
+        logger.warning(f"Media ulanish havzasini tayyorlashda ogohlantirish: {e}")
 
     cfg = load_config(CONFIG_FILE, get_configured_target())
     changed = False
@@ -214,7 +385,7 @@ async def preload_album_entities(client: TelegramClient):
             except Exception as e:
                 logger.warning(f"Username ({entry.get('username')}) ID sini aniqlashda xato: {e}")
     if changed:
-        save_config(CONFIG_FILE, cfg)
+        persist_config(cfg)
 
 
 def check_media_type(message):
@@ -342,11 +513,11 @@ async def _download_video_thumb(client, message, doc, temp_dir, is_video, is_vid
     return None
 
 
-async def _stream_protected_big_document(client, target, message, temp_dir, is_video, is_video_note, caption=None):
-    """10 MB dan katta himoyalangan videoni diskka yozmasdan 6 oqimda parallel uzatadi."""
+async def _stream_protected_document(client, target, message, temp_dir, is_video, is_video_note, caption=None):
+    """Himoyalangan video/hujjatni diskka yozmasdan ko'p TCP ulanishda konveyer (pipeline) usulida uzatadi."""
     doc = getattr(getattr(message, "media", None), "document", None)
     file_size = getattr(doc, "size", 0) or 0
-    if not doc or file_size <= 10 * 1024 * 1024:
+    if not doc or file_size <= 0:
         return False
 
     try:
@@ -354,94 +525,167 @@ async def _stream_protected_big_document(client, target, message, temp_dir, is_v
     except Exception:
         return False
 
+    is_big = file_size > 10 * 1024 * 1024
+    part_size = 512 * 1024 if is_big else utils.get_appropriated_part_size(file_size) * 1024
+    if part_size <= 0:
+        part_size = 512 * 1024
+
     location = info.location
-    dc_id = info.dc_id
-    part_size = 512 * 1024
     part_count = (file_size + part_size - 1) // part_size
     file_id = helpers.generate_random_long()
     file_name = _infer_media_filename(message, doc, is_video)
 
-    state = {"sender": None, "borrowed": False, "dc_id": dc_id}
+    pool = _get_sender_pool(client)
+    dl_state = {"dc_id": info.dc_id or client.session.dc_id, "senders": []}
+    ul_senders = await pool.get_senders(client.session.dc_id, count=SENDER_POOL_SIZE)
+    dl_state["senders"] = await pool.get_senders(dl_state["dc_id"], count=SENDER_POOL_SIZE)
+
     ref_lock = asyncio.Lock()
+    thumb_task = asyncio.create_task(
+        _download_video_thumb(client, message, doc, temp_dir, is_video, is_video_note)
+    )
     thumb_path = None
     t0 = time.monotonic()
 
-    try:
-        if dc_id and dc_id != client.session.dc_id:
-            state["sender"] = await client._borrow_exported_sender(dc_id)
-            state["borrowed"] = True
-        else:
-            state["sender"] = client._sender
+    upload_queue = asyncio.Queue(maxsize=STREAM_QUEUE_MAXSIZE)
+    next_fetch_idx = [0]
+    dl_workers_active = [min(STREAM_FETCH_WORKERS, part_count)]
+    abort_event = asyncio.Event()
+    first_error = [None]
 
-        async def fetch_chunk(part_index):
-            offset = part_index * part_size
-            for attempt in range(5):
-                try:
-                    req = functions.upload.GetFileRequest(location, offset=offset, limit=part_size)
-                    result = await client._call(state["sender"], req)
-                    if isinstance(result, types.upload.FileCdnRedirect):
-                        raise _FallbackToDisk("FileCdnRedirect")
-                    data = bytes(result.bytes)
-                    if not data:
-                        raise RuntimeError(f"Empty chunk at part {part_index}")
-                    return data
-                except errors.FileMigrateError as e:
-                    async with ref_lock:
-                        if state["dc_id"] != e.new_dc:
-                            if state["borrowed"] and state["sender"] is not None:
-                                await client._return_exported_sender(state["sender"])
-                            state["sender"] = await client._borrow_exported_sender(e.new_dc)
-                            state["borrowed"] = True
-                            state["dc_id"] = e.new_dc
-                except (errors.FilerefUpgradeNeededError, errors.FileReferenceExpiredError):
-                    async with ref_lock:
-                        refreshed = await client.get_messages(message.chat_id, ids=message.id)
-                        new_doc = getattr(getattr(refreshed, "media", None), "document", None)
-                        if not new_doc or new_doc.id != doc.id:
-                            raise
-                        location.file_reference = new_doc.file_reference
-                except errors.FloodWaitError as e:
-                    await asyncio.sleep(e.seconds + 1)
-                except (errors.TimedOutError, asyncio.TimeoutError, ConnectionError):
-                    if attempt == 4:
+    md5_hash = hashlib.md5() if not is_big else None
+    md5_pending = {}
+    md5_next_idx = [0]
+
+    def _feed_md5(idx: int, chunk: bytes):
+        md5_pending[idx] = chunk
+        while md5_next_idx[0] in md5_pending:
+            md5_hash.update(md5_pending.pop(md5_next_idx[0]))
+            md5_next_idx[0] += 1
+
+    async def fetch_chunk(part_index: int) -> bytes:
+        offset = part_index * part_size
+        for attempt in range(5):
+            if abort_event.is_set():
+                raise asyncio.CancelledError()
+            try:
+                senders = dl_state["senders"]
+                sender = senders[part_index % len(senders)]
+                req = functions.upload.GetFileRequest(location, offset=offset, limit=part_size)
+                result = await client._call(sender, req)
+                if isinstance(result, types.upload.FileCdnRedirect):
+                    raise _FallbackToDisk("FileCdnRedirect")
+                data = bytes(result.bytes)
+                if not data:
+                    raise RuntimeError(f"Empty chunk at part {part_index}")
+                return data
+            except errors.FileMigrateError as e:
+                async with ref_lock:
+                    if dl_state["dc_id"] != e.new_dc:
+                        dl_state["senders"] = await pool.get_senders(e.new_dc, count=SENDER_POOL_SIZE)
+                        dl_state["dc_id"] = e.new_dc
+            except (errors.FilerefUpgradeNeededError, errors.FileReferenceExpiredError):
+                async with ref_lock:
+                    refreshed = await client.get_messages(message.chat_id, ids=message.id)
+                    new_doc = getattr(getattr(refreshed, "media", None), "document", None)
+                    if not new_doc or new_doc.id != doc.id:
                         raise
-                    await asyncio.sleep(1)
-            raise RuntimeError(f"GetFileRequest failed at part {part_index}")
+                    location.file_reference = new_doc.file_reference
+            except errors.FloodWaitError as e:
+                await asyncio.sleep(e.seconds + 1)
+            except (errors.TimedOutError, asyncio.TimeoutError, ConnectionError):
+                if attempt == 4:
+                    raise
+                await asyncio.sleep(0.5)
+        raise RuntimeError(f"GetFileRequest failed at part {part_index}")
 
-        async def upload_part(part_index, chunk):
-            for attempt in range(5):
-                try:
+    async def upload_part(part_index: int, chunk: bytes) -> None:
+        for attempt in range(5):
+            if abort_event.is_set():
+                raise asyncio.CancelledError()
+            try:
+                sender = ul_senders[part_index % len(ul_senders)]
+                if is_big:
                     req = functions.upload.SaveBigFilePartRequest(file_id, part_index, part_count, chunk)
-                    if await client(req):
-                        return
-                except errors.FloodWaitError as e:
-                    await asyncio.sleep(e.seconds + 1)
-                except (errors.TimedOutError, asyncio.TimeoutError, ConnectionError):
-                    if attempt == 4:
-                        raise
-                    await asyncio.sleep(1)
-            raise RuntimeError(f"SaveBigFilePartRequest failed at part {part_index}")
+                else:
+                    req = functions.upload.SaveFilePartRequest(file_id, part_index, chunk)
+                if await client._call(sender, req):
+                    return
+            except errors.FloodWaitError as e:
+                await asyncio.sleep(e.seconds + 1)
+            except (errors.TimedOutError, asyncio.TimeoutError, ConnectionError):
+                if attempt == 4:
+                    raise
+                await asyncio.sleep(0.5)
+        raise RuntimeError(f"SavePart failed at part {part_index}")
 
-        logger.info(f"🚀 Tezkor oqimli uzatish boshlandi: {file_size / (1024 * 1024):.1f} MB ({part_count} qism)")
-        first_chunk = await fetch_chunk(0)
-        await upload_part(0, first_chunk)
+    async def _put_queue(item):
+        while not abort_event.is_set():
+            try:
+                upload_queue.put_nowait(item)
+                return
+            except asyncio.QueueFull:
+                await asyncio.sleep(0.02)
 
-        if part_count > 1:
-            next_idx = [1]
+    async def dl_worker():
+        try:
+            while not abort_event.is_set():
+                idx = next_fetch_idx[0]
+                if idx >= part_count:
+                    return
+                next_fetch_idx[0] += 1
+                chunk = await fetch_chunk(idx)
+                await _put_queue((idx, chunk))
+        except Exception as exc:
+            if first_error[0] is None:
+                first_error[0] = exc
+            abort_event.set()
+        finally:
+            dl_workers_active[0] -= 1
+            if dl_workers_active[0] == 0 and not abort_event.is_set():
+                ul_count = min(STREAM_UPLOAD_WORKERS, part_count)
+                for _ in range(ul_count):
+                    await _put_queue(None)
 
-            async def worker():
-                while True:
-                    idx = next_idx[0]
-                    if idx >= part_count:
-                        return
-                    next_idx[0] += 1
-                    chunk = await fetch_chunk(idx)
-                    await upload_part(idx, chunk)
+    async def ul_worker():
+        try:
+            while not abort_event.is_set():
+                try:
+                    item = await asyncio.wait_for(upload_queue.get(), timeout=0.1)
+                except asyncio.TimeoutError:
+                    continue
+                if item is None:
+                    return
+                idx, chunk = item
+                if md5_hash is not None:
+                    _feed_md5(idx, chunk)
+                await upload_part(idx, chunk)
+        except Exception as exc:
+            if first_error[0] is None:
+                first_error[0] = exc
+            abort_event.set()
 
-            await asyncio.gather(*(worker() for _ in range(min(6, part_count - 1))))
+    try:
+        logger.info(
+            f"⚡ Konveyer oqimli uzatish boshlandi: {file_size / (1024 * 1024):.1f} MB "
+            f"({part_count} qism, DL={len(dl_state['senders'])}, UL={len(ul_senders)})"
+        )
+        dl_count = min(STREAM_FETCH_WORKERS, part_count)
+        ul_count = min(STREAM_UPLOAD_WORKERS, part_count)
+        tasks = [asyncio.create_task(dl_worker()) for _ in range(dl_count)] + [
+            asyncio.create_task(ul_worker()) for _ in range(ul_count)
+        ]
+        await asyncio.gather(*tasks)
 
-        thumb_path = await _download_video_thumb(client, message, doc, temp_dir, is_video, is_video_note)
-        input_file = types.InputFileBig(file_id, part_count, file_name)
+        if first_error[0] is not None:
+            raise first_error[0]
+
+        thumb_path = await thumb_task
+        if is_big:
+            input_file = types.InputFileBig(file_id, part_count, file_name)
+        else:
+            input_file = types.InputFile(file_id, part_count, file_name, md5_hash.hexdigest())
+
         send_kwargs = _extract_video_send_kwargs(message, is_video, is_video_note, file_name=file_name)
         if getattr(doc, "mime_type", None):
             send_kwargs["mime_type"] = doc.mime_type
@@ -451,8 +695,11 @@ async def _stream_protected_big_document(client, target, message, temp_dir, is_v
             send_kwargs["thumb"] = thumb_path
 
         await client.send_file(target, input_file, **send_kwargs)
+        elapsed = max(time.monotonic() - t0, 0.01)
+        speed = (file_size / (1024 * 1024)) / elapsed
         logger.info(
-            f"⚡ Tezkor oqimli uzatish yakunlandi: {file_size / (1024 * 1024):.1f} MB ({time.monotonic() - t0:.1f}s)"
+            f"🚀 Tezkor oqimli uzatish yakunlandi: {file_size / (1024 * 1024):.1f} MB "
+            f"({elapsed:.1f}s, {speed:.1f} MB/s)"
         )
         return True
     except _FallbackToDisk as e:
@@ -462,14 +709,18 @@ async def _stream_protected_big_document(client, target, message, temp_dir, is_v
         logger.warning(f"⚠️ Tezkor oqimli uzatish muvaffaqiyatsiz ({e}), oddiy yuklash sinab ko'riladi...")
         return False
     finally:
+        if not thumb_task.done():
+            thumb_task.cancel()
+        elif not thumb_task.cancelled():
+            try:
+                tpath = thumb_task.result()
+                if tpath and os.path.exists(tpath):
+                    os.remove(tpath)
+            except Exception:
+                pass
         if thumb_path and os.path.exists(thumb_path):
             try:
                 os.remove(thumb_path)
-            except Exception:
-                pass
-        if state["borrowed"] and state["sender"] is not None:
-            try:
-                await client._return_exported_sender(state["sender"])
             except Exception:
                 pass
 
@@ -477,8 +728,14 @@ async def _stream_protected_big_document(client, target, message, temp_dir, is_v
 async def _send_downloaded_media(client, target, message, temp_dir, prefix, is_video, is_video_note, caption=None):
     """Media faylni vaqtincha yuklab olib, kanalga mustaqil fayl sifatida yuboradi."""
     temp_file = os.path.join(temp_dir, f"{prefix}_{int(time.time())}_{message.id}")
+    doc = getattr(getattr(message, "media", None), "document", None)
+    thumb_task = asyncio.create_task(
+        _download_video_thumb(client, message, doc, temp_dir, is_video, is_video_note)
+    )
     downloaded = await client.download_media(message, file=temp_file)
     if not downloaded or not os.path.exists(downloaded):
+        if not thumb_task.done():
+            thumb_task.cancel()
         return False
 
     thumb_path = None
@@ -487,8 +744,7 @@ async def _send_downloaded_media(client, target, message, temp_dir, prefix, is_v
         if caption and not is_video_note:
             send_kwargs["caption"] = caption[:1024]
 
-        doc = getattr(getattr(message, "media", None), "document", None)
-        thumb_path = await _download_video_thumb(client, message, doc, temp_dir, is_video, is_video_note)
+        thumb_path = await thumb_task
         if thumb_path:
             send_kwargs["thumb"] = thumb_path
 
@@ -503,12 +759,20 @@ async def _send_downloaded_media(client, target, message, temp_dir, prefix, is_v
                     pass
 
 
+def _is_forward_restricted_error(err: Exception) -> bool:
+    """Forward taqiqlangan (noforwards / protected chat) xatosini aniqlaydi."""
+    if isinstance(err, errors.ChatForwardsRestrictedError):
+        return True
+    return "protected chat" in str(err).lower() or "forwards restricted" in str(err).lower()
+
+
 async def forward_to_album(client: TelegramClient, event, sender, target_ref=None, media_key=None) -> bool:
-    """Ruxsat berilgan kontakt/bot mediaini (rasm, video, krujok, View Once) kanalga uzatadi."""
+    """Ruxsat berilgan kontakt/bot mediaini (rasm, video, krujok, View Once) kanalga tezkor uzatadi."""
     msg_obj = getattr(event, "message", None)
     message = msg_obj if hasattr(msg_obj, "id") else event
     is_photo, is_video, is_video_note, is_view_once, ttl_seconds = check_media_type(message)
     sender_name = get_entity_display_name(sender)
+    chat_id = getattr(message, "chat_id", None) or getattr(sender, "id", None)
 
     if is_video_note:
         media_name = "dumaloq video xabar (krujok)"
@@ -527,7 +791,7 @@ async def forward_to_album(client: TelegramClient, event, sender, target_ref=Non
         os.makedirs(temp_dir, exist_ok=True)
 
         if is_view_once:
-            async with _get_forward_lock():
+            async with _get_transfer_semaphore():
                 caption = f"⏱ [Bir martalik {media_name}] {sender_name} dan"
                 if await _send_downloaded_media(
                     client, target, message, temp_dir, "viewonce", is_video, is_video_note, caption=caption
@@ -535,25 +799,36 @@ async def forward_to_album(client: TelegramClient, event, sender, target_ref=Non
                     logger.info(f"🔥 BIR MARTALIK {media_name} saqlandi! ({sender_name})")
                     return True
 
-        try:
-            await client.forward_messages(target, message)
-            logger.info(f"✅ {sender_name} dan {media_name}{tag} kanalga uzatildi.")
-            return True
-        except Exception as forward_err:
-            logger.warning(f"⚠️ Forward taqiqlangan ({forward_err}), yuklab yuborilmoqda...")
-            caption = getattr(message, "message", None) or None
-            async with _get_forward_lock():
-                if await _stream_protected_big_document(
-                    client, target, message, temp_dir, is_video, is_video_note, caption=caption
-                ):
-                    logger.info(f"✅ {sender_name} dan {media_name} tezkor oqimda uzatildi.")
-                    return True
-                if await _send_downloaded_media(
-                    client, target, message, temp_dir, "media", is_video, is_video_note, caption=caption
-                ):
-                    logger.info(f"✅ {sender_name} dan {media_name} yuklab uzatildi.")
-                    return True
+        skip_forward = chat_id in _protected_chats or bool(getattr(sender, "noforwards", False))
+        forward_err = None
+        if not skip_forward:
+            try:
+                await client.forward_messages(target, message)
+                logger.info(f"✅ {sender_name} dan {media_name}{tag} kanalga uzatildi.")
+                return True
+            except Exception as err:
+                forward_err = err
+                if _is_forward_restricted_error(err) and chat_id is not None:
+                    _protected_chats.add(chat_id)
+                logger.warning(f"⚠️ Forward taqiqlangan ({err}), tezkor oqimga o'tilmoqda...")
+        else:
+            logger.info(f"⚡ Himoyalangan chat ({sender_name}), to'g'ridan-to'g'ri tezkor oqim boshlandi...")
+
+        caption = getattr(message, "message", None) or None
+        async with _get_transfer_semaphore():
+            if await _stream_protected_document(
+                client, target, message, temp_dir, is_video, is_video_note, caption=caption
+            ):
+                logger.info(f"✅ {sender_name} dan {media_name} tezkor oqimda uzatildi.")
+                return True
+            if await _send_downloaded_media(
+                client, target, message, temp_dir, "media", is_video, is_video_note, caption=caption
+            ):
+                logger.info(f"✅ {sender_name} dan {media_name} yuklab uzatildi.")
+                return True
+            if forward_err is not None:
                 raise forward_err
+            raise RuntimeError("Media faylni uzatib bo'lmadi.")
     except Exception as e:
         if media_key is not None:
             try:
@@ -665,7 +940,7 @@ def register_handlers(client: TelegramClient):
             matched_entry["id"] = sender_id
             if sender_username:
                 matched_entry["username"] = sender_username
-            save_config(CONFIG_FILE, cfg)
+            persist_config(cfg)
 
         is_photo, is_video, is_video_note, _, _ = check_media_type(event.message)
         if not (is_photo or is_video or is_video_note):
@@ -688,11 +963,15 @@ def register_handlers(client: TelegramClient):
 
     @client.on(events.NewMessage(outgoing=True))
     async def on_outgoing_message(event):
+        global _self_id
         text = (event.raw_text or "").strip()
         if not text:
             return
-        me = await client.get_me()
-        is_saved = event.chat_id == me.id
+
+        if _self_id is None:
+            cached_self = getattr(getattr(client, "_mb_entity_cache", None), "self_id", None)
+            _self_id = cached_self or (await client.get_me()).id
+        is_saved = event.chat_id == _self_id
 
         is_cmd, raw_args = _parse_outgoing_command(text, event.is_private, is_saved)
         if not is_cmd:
@@ -735,9 +1014,9 @@ def register_handlers(client: TelegramClient):
                     existing["name"] = existing.get("name") or name
                     if target_username:
                         existing["username"] = target_username
-                    save_config(CONFIG_FILE, cfg)
+                    persist_config(cfg)
                     await respond(
-                        f"✅ **Ruxsat faollashtirildi!**\n👤 {name} dan video, rasm va krujoklar kanalga uzatiladi.",
+                        f"✅ **Ruxsat faollashtirildi!**\n👤 {name} dan video, rasm va krujoklar kanalga tezkor uzatiladi.",
                         delay=4,
                     )
                 else:
@@ -745,9 +1024,9 @@ def register_handlers(client: TelegramClient):
                 return
 
             album_allowed.append({"id": target_user.id, "name": name, "username": target_username})
-            save_config(CONFIG_FILE, cfg)
+            persist_config(cfg)
             await respond(
-                f"✅ **Ruxsat berildi!**\n👤 {name} dan video, rasm va krujoklar kanalga uzatiladi.",
+                f"✅ **Ruxsat berildi!**\n👤 {name} dan video, rasm va krujoklar kanalga tezkor uzatiladi.",
                 delay=4,
             )
 
@@ -770,7 +1049,7 @@ def register_handlers(client: TelegramClient):
                     ]
                     if len(new_allowed) != len(album_allowed):
                         album_cfg["allowed_users"] = new_allowed
-                        save_config(CONFIG_FILE, cfg)
+                        persist_config(cfg)
                         await respond(f"🛑 **{subarg}** ro'yxatdan o'chirildi.", delay=4)
                         return
                 await respond("ℹ️ Kontakt yoki bot chatida turib `agent stop` deb yozing.", delay=4)
@@ -786,7 +1065,7 @@ def register_handlers(client: TelegramClient):
                 await respond(f"ℹ️ **{name}** ruxsat berilganlar ro'yxatida topilmadi.", delay=4)
             else:
                 album_cfg["allowed_users"] = new_allowed
-                save_config(CONFIG_FILE, cfg)
+                persist_config(cfg)
                 await respond(f"🛑 **Agent to'xtatildi!**\n👤 {name} dan media uzatish to'xtatildi.", delay=4)
 
         elif action in ("uzat", "saqla", "save", "forward"):
@@ -811,7 +1090,7 @@ def register_handlers(client: TelegramClient):
                 await respond(f"ℹ️ Hozirgi kanal: `{ch_id}`\nO'zgartirish: `agent kanal <ID yoki havola>`", delay=6)
                 return
             try:
-                entity = await resolve_album_target(client, subarg)
+                entity = await resolve_album_target(client, subarg, force_refresh=True)
                 resolved_id = utils.get_peer_id(entity) if not isinstance(entity, int) else entity
                 await respond(
                     f"✅ Kanal yangilandi: **{get_entity_display_name(entity)}** (`{resolved_id}`)",
@@ -822,12 +1101,12 @@ def register_handlers(client: TelegramClient):
 
         elif action in ("yoqish", "on"):
             album_cfg["enabled"] = True
-            save_config(CONFIG_FILE, cfg)
+            persist_config(cfg)
             await respond("🟢 **Media uzatish yoqildi!**", delay=4)
 
         elif action in ("ochirish", "off"):
             album_cfg["enabled"] = False
-            save_config(CONFIG_FILE, cfg)
+            persist_config(cfg)
             await respond("🔴 **Media uzatish vaqtincha o'chirildi.**", delay=4)
 
         elif action in ("holat", "status", "info"):
@@ -874,7 +1153,7 @@ def register_handlers(client: TelegramClient):
                 "• `agent kanal <ID|havola>` — Kanalni almashtirish\n"
                 "• `agent on` / `agent off` — Uzatishni yoqish/o'chirish\n"
                 "• `agent menyu` — Qo'llanmani ko'rish\n"
-                "📌 Faqat Video, Krujok va Rasm uzatiladi (View Once va himoyalangan videolar ham)."
+                "📌 Faqat Video, Krujok va Rasm uzatiladi (View Once va himoyalangan videolar tezkor konveyerda)."
             )
             await respond(menu_msg, delay=10)
 
@@ -900,12 +1179,13 @@ async def keep_alive_loop():
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
-    global _client
+    global _client, _self_id
     _client = create_client()
     register_handlers(_client)
     logger.info("🚀 Telethon Userbot Agent 2 ulanmoqda...")
     await _client.start()
     me = await _client.get_me()
+    _self_id = me.id
     logger.info(f"✅ Telethon ulandi: {get_entity_display_name(me)} (id={me.id})")
     await preload_album_entities(_client)
 
@@ -914,6 +1194,10 @@ async def lifespan(app: FastAPI):
         yield
     finally:
         keepalive_task.cancel()
+        if _render_sync_task and not _render_sync_task.done():
+            _render_sync_task.cancel()
+        if _sender_pool is not None:
+            await _sender_pool.close_all()
         logger.info("🛑 Telethon uzilmoqda...")
         if _client is not None:
             await _client.disconnect()

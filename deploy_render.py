@@ -46,9 +46,10 @@ def _find_service(headers: dict, name: str):
     return None
 
 
-def _build_env_vars(external_url: str = "") -> list:
+def _build_env_vars(external_url: str = "", service_id: str = "") -> list:
     api_id = os.environ.get("TELEGRAM_API_ID", "").strip()
     api_hash = os.environ.get("TELEGRAM_API_HASH", "").strip()
+    render_key = os.environ.get("RENDER_API_KEY", "").strip()
     session_str = os.environ.get("TELEGRAM_STRING_SESSION", "").strip()
     if not session_str and os.path.exists(SESSION_SECRET_FILE):
         with open(SESSION_SECRET_FILE, "r", encoding="utf-8") as f:
@@ -75,6 +76,11 @@ def _build_env_vars(external_url: str = "") -> list:
         {"key": "TELEGRAM_STRING_SESSION", "value": session_str},
         {"key": "ALBUM_TARGET", "value": album_target},
     ]
+
+    if render_key:
+        env_vars.append({"key": "RENDER_API_KEY", "value": render_key})
+    if service_id:
+        env_vars.append({"key": "RENDER_SERVICE_ID", "value": service_id})
 
     if os.path.exists(CONFIG_FILE):
         cfg = load_config(CONFIG_FILE, album_target)
@@ -141,7 +147,7 @@ def deploy_to_render(service_name: str, repo_url: str, branch: str, region: str,
 
         if service_url:
             upsert_env_var(ENV_FILE, "RENDER_EXTERNAL_URL", service_url)
-            env_vars = _build_env_vars(external_url=service_url)
+            env_vars = _build_env_vars(external_url=service_url, service_id=service_id)
             requests.put(
                 f"{RENDER_API_BASE}/services/{service_id}/env-vars",
                 headers=headers,
@@ -152,7 +158,12 @@ def deploy_to_render(service_name: str, repo_url: str, branch: str, region: str,
         service_id = existing["id"]
         service_url = _extract_service_url(existing)
         print(f"♻️ Mavjud servis yangilanmoqda: {service_name} ({service_id})...")
-        env_vars = _build_env_vars(external_url=service_url)
+        # StringSession ikki konteynerda bir vaqtda ulanmasligi uchun avval to'xtatamiz
+        print("⏸️ Eski konteyner xavfsiz to'xtatilmoqda (AuthKeyDuplicated oldini olish)...")
+        requests.post(f"{RENDER_API_BASE}/services/{service_id}/suspend", headers=headers, timeout=20)
+        time.sleep(5)
+
+        env_vars = _build_env_vars(external_url=service_url, service_id=service_id)
         r_env = requests.put(
             f"{RENDER_API_BASE}/services/{service_id}/env-vars",
             headers=headers,
@@ -163,6 +174,8 @@ def deploy_to_render(service_name: str, repo_url: str, branch: str, region: str,
             print(f"❌ Env vars yangilash xatosi ({r_env.status_code}): {r_env.text}", file=sys.stderr)
             return 1
 
+        requests.post(f"{RENDER_API_BASE}/services/{service_id}/resume", headers=headers, timeout=20)
+        time.sleep(2)
         r_dep = requests.post(
             f"{RENDER_API_BASE}/services/{service_id}/deploys",
             headers=headers,
@@ -175,7 +188,12 @@ def deploy_to_render(service_name: str, repo_url: str, branch: str, region: str,
         deploy_info = r_dep.json()
 
     upsert_env_var(ENV_FILE, "RENDER_SERVICE_ID", service_id)
-    deploy_id = deploy_info.get("id")
+    deploy_id = deploy_info.get("id") or (data.get("deployId") if existing is None else None)
+    if not deploy_id:
+        r_list = requests.get(f"{RENDER_API_BASE}/services/{service_id}/deploys?limit=1", headers=headers, timeout=15)
+        if r_list.status_code == 200 and r_list.json():
+            d0 = r_list.json()[0]
+            deploy_id = d0.get("deploy", d0).get("id")
     print(f"📦 Deploy ID: {deploy_id or 'kutilmoqda'}")
 
     if wait_deploy and deploy_id:

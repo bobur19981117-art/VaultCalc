@@ -143,20 +143,37 @@ def _merge_env_contacts(cfg: dict, raw_env_json: str) -> dict:
     return cfg
 
 
+_CONFIG_CACHE = {}
+
+
+def clear_config_cache(config_file: str = None) -> None:
+    """Konfiguratsiya keshini tozalaydi (testlar yoki qayta yuklash uchun)."""
+    if config_file is None:
+        _CONFIG_CACHE.clear()
+    else:
+        _CONFIG_CACHE.pop(os.path.abspath(config_file), None)
+
+
 def load_config(config_file: str, default_target=None) -> dict:
-    """Konfiguratsiyani fayl yoki muhit o'zgaruvchisidan yuklaydi."""
+    """Konfiguratsiyani xotira keshidan, fayldan yoki muhit o'zgaruvchisidan yuklaydi."""
+    abs_path = os.path.abspath(config_file)
+    cached = _CONFIG_CACHE.get(abs_path)
+    if cached is not None:
+        return cached
+
     base = default_config(default_target)
     if not os.path.exists(config_file):
         env_contacts = os.environ.get("ALLOWED_CONTACTS_JSON", "").strip()
         if env_contacts:
             base = _merge_env_contacts(base, env_contacts)
         save_config(config_file, base)
-        return base
+        return _CONFIG_CACHE[abs_path]
 
     try:
         with open(config_file, "r", encoding="utf-8") as f:
             cfg = json.load(f)
     except Exception:
+        _CONFIG_CACHE[abs_path] = base
         return base
 
     merged = deepcopy(base)
@@ -173,13 +190,16 @@ def load_config(config_file: str, default_target=None) -> dict:
         elif not isinstance(env_target, int) and not merged["album_settings"].get("channel_ref"):
             merged["album_settings"]["channel_ref"] = env_target
 
+    _CONFIG_CACHE[abs_path] = merged
     return merged
 
 
 def save_config(config_file: str, cfg: dict) -> None:
-    """Konfiguratsiyani JSON faylga saqlaydi."""
-    parent = os.path.dirname(os.path.abspath(config_file))
+    """Konfiguratsiyani JSON faylga va xotira keshiga saqlaydi."""
+    abs_path = os.path.abspath(config_file)
+    parent = os.path.dirname(abs_path)
     if parent:
         os.makedirs(parent, exist_ok=True)
     with open(config_file, "w", encoding="utf-8") as f:
         json.dump(cfg, f, indent=2, ensure_ascii=False)
+    _CONFIG_CACHE[abs_path] = cfg

@@ -15,16 +15,26 @@ from telethon.tl.types import (
 )
 
 from config_utils import (
+    clear_config_cache,
     extract_invite_hash,
     find_allowed_entry,
     load_config,
     load_dotenv_file,
     matches_allowed_entry,
     parse_target_ref,
+    save_config,
     upsert_env_var,
 )
 from generate_session import _render_ascii_qr, describe_sent_code_type
-from main import _parse_outgoing_command, check_media_type, get_message_media_key, health, root
+from main import (
+    _is_forward_restricted_error,
+    _parse_outgoing_command,
+    _stream_protected_document,
+    check_media_type,
+    get_message_media_key,
+    health,
+    root,
+)
 
 
 class TestConfigAndTargetParsing(unittest.TestCase):
@@ -65,12 +75,17 @@ class TestConfigAndTargetParsing(unittest.TestCase):
             self.assertEqual(os.environ.get("TEST_AGENT_KEY"), "val2")
 
             cfg_path = os.path.join(tmpdir, "allowed_contacts.json")
+            clear_config_cache(cfg_path)
             os.environ["ALLOWED_CONTACTS_JSON"] = json.dumps(
                 [{"id": 42, "name": "Test", "username": "tester"}]
             )
             cfg = load_config(cfg_path, "-100999888777")
             self.assertEqual(cfg["album_settings"]["channel_id"], -100999888777)
             self.assertEqual(cfg["album_settings"]["allowed_users"][0]["id"], 42)
+            cfg["album_settings"]["enabled"] = False
+            save_config(cfg_path, cfg)
+            self.assertFalse(load_config(cfg_path)["album_settings"]["enabled"])
+            clear_config_cache(cfg_path)
             os.environ.pop("ALLOWED_CONTACTS_JSON", None)
 
 
@@ -180,6 +195,85 @@ class TestMediaAndCommandParsing(unittest.TestCase):
         self.assertIn("SMS", sms_msg)
         qr_art = _render_ascii_qr("tg://login?token=test_token_123")
         self.assertTrue(len(qr_art.splitlines()) >= 5)
+
+    def test_forward_restricted_detection_and_streaming_pipeline(self):
+        import asyncio
+        import hashlib
+        from unittest.mock import patch
+        from telethon import errors, functions, types
+
+        self.assertTrue(_is_forward_restricted_error(Exception("You can't forward messages from a protected chat")))
+        self.assertTrue(_is_forward_restricted_error(errors.ChatForwardsRestrictedError(request=None)))
+        self.assertFalse(_is_forward_restricted_error(Exception("random error")))
+
+        payload = b"0123456789ABCDEF" * 125000  # 2 MB -> ko'p qismli parallel oqim + tartibli MD5 testi
+        expected_md5 = hashlib.md5(payload).hexdigest()
+        uploaded_parts = {}
+        sent_files = []
+
+        class FakeClient:
+            def __init__(self):
+                self.session = SimpleNamespace(dc_id=2)
+                self._sender = object()
+
+            async def _call(self, sender, req):
+                if isinstance(req, functions.upload.GetFileRequest):
+                    chunk = payload[req.offset : req.offset + req.limit]
+                    return SimpleNamespace(bytes=chunk)
+                if isinstance(req, functions.upload.SaveFilePartRequest):
+                    uploaded_parts[req.file_part] = req.bytes
+                    return True
+                raise AssertionError(f"Unexpected req: {req}")
+
+            async def send_file(self, target, file_obj, **kwargs):
+                sent_files.append((target, file_obj, kwargs))
+
+        class FakePool:
+            def __init__(self, client):
+                self.client = client
+
+            async def get_senders(self, dc_id, count=3):
+                return ["s1", "s2"]
+
+        fake_doc = types.Document(
+            id=555,
+            access_hash=777,
+            file_reference=b"ref",
+            date=0,
+            dc_id=2,
+            size=len(payload),
+            mime_type="video/mp4",
+            thumbs=[],
+            attributes=[DocumentAttributeFilename("demo.mp4")],
+        )
+        fake_msg = SimpleNamespace(id=10, chat_id=20, media=SimpleNamespace(document=fake_doc))
+
+        with tempfile.TemporaryDirectory() as tmpdir, patch("main._get_sender_pool", side_effect=FakePool):
+            ok = asyncio.run(
+                _stream_protected_document(FakeClient(), -100123, fake_msg, tmpdir, True, False)
+            )
+        self.assertTrue(ok)
+        self.assertEqual(len(sent_files), 1)
+        input_file = sent_files[0][1]
+        self.assertIsInstance(input_file, types.InputFile)
+        self.assertEqual(input_file.md5_checksum, expected_md5)
+        reconstructed = b"".join(uploaded_parts[i] for i in sorted(uploaded_parts))
+        self.assertEqual(reconstructed, payload)
+
+        # Abort holatida (FileCdnRedirect) queue deadlock qilmasligini tekshirish
+        class CdnFakeClient(FakeClient):
+            async def _call(self, sender, req):
+                if isinstance(req, functions.upload.GetFileRequest):
+                    return types.upload.FileCdnRedirect(
+                        dc_id=2, file_token=b"tok", encryption_key=b"k" * 32, encryption_iv=b"i" * 16, file_hashes=[]
+                    )
+                return True
+
+        with tempfile.TemporaryDirectory() as tmpdir, patch("main._get_sender_pool", side_effect=FakePool):
+            cdn_ok = asyncio.run(
+                _stream_protected_document(CdnFakeClient(), -100123, fake_msg, tmpdir, True, False)
+            )
+        self.assertFalse(cdn_ok)
 
 
 if __name__ == "__main__":

@@ -39,6 +39,7 @@ logging.basicConfig(
     level=logging.INFO,
     format="%(asctime)s [%(levelname)s] %(message)s",
 )
+logging.getLogger("telethon.network.mtprotosender").setLevel(logging.ERROR)
 logger = logging.getLogger(__name__)
 
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
@@ -212,7 +213,7 @@ class _MediaSenderPool:
         dc = await self.client._get_dc(dc_id)
         is_home = dc_id == self.client.session.dc_id
         auth_key = self.client.session.auth_key if is_home else None
-        sender = MTProtoSender(auth_key, loggers=self.client._log, auto_reconnect=False)
+        sender = MTProtoSender(auth_key, loggers=self.client._log, auto_reconnect=True)
         await sender.connect(
             self.client._connection(
                 dc.ip_address,
@@ -749,10 +750,14 @@ async def _stream_protected_document(
             f"({elapsed:.1f}s, {speed:.1f} MB/s)"
         )
         return True
+    except TargetWriteForbiddenError:
+        raise
     except _FallbackToDisk as e:
         logger.info(f"ℹ️ Oqimli uzatishdan disk rejimiga o'tildi: {e}")
         return False
     except Exception as e:
+        if _is_write_forbidden_error(e):
+            raise TargetWriteForbiddenError(str(e)) from e
         logger.warning(f"⚠️ Tezkor oqimli uzatish muvaffaqiyatsiz ({e}), oddiy yuklash sinab ko'riladi...")
         return False
     finally:
@@ -806,8 +811,38 @@ async def _send_downloaded_media(client, target, message, temp_dir, prefix, is_v
                     pass
 
 
+class TargetWriteForbiddenError(PermissionError):
+    """Maqsadli kanal yoki chatga yozish/post joylash huquqi yo'q."""
+
+
+def _is_write_forbidden_error(err: Exception) -> bool:
+    """Maqsadli chatga yozish taqiqlangan (admin/post huquqi yo'q) xatosini aniqlaydi."""
+    if isinstance(err, (errors.ChatWriteForbiddenError, errors.ChatAdminRequiredError, TargetWriteForbiddenError)):
+        return True
+    msg = str(err).lower()
+    return (
+        "you can't write in this chat" in msg
+        or "chat_write_forbidden" in msg
+        or "chat_admin_required" in msg
+    )
+
+
+def _can_post_to_target(entity) -> bool:
+    """Kanalga post joylash huquqi bor-yo'qligini entity atributlaridan tekshiradi."""
+    if entity is None or isinstance(entity, int):
+        return True
+    if getattr(entity, "broadcast", False):
+        if getattr(entity, "creator", False):
+            return True
+        rights = getattr(entity, "admin_rights", None)
+        return bool(rights and getattr(rights, "post_messages", False))
+    return True
+
+
 def _is_forward_restricted_error(err: Exception) -> bool:
     """Forward taqiqlangan (noforwards / protected chat) xatosini aniqlaydi."""
+    if _is_write_forbidden_error(err):
+        return False
     if isinstance(err, errors.ChatForwardsRestrictedError):
         return True
     return "protected chat" in str(err).lower() or "forwards restricted" in str(err).lower()
@@ -929,7 +964,14 @@ async def _run_tracked_transfer(sender_name: str, media_kind: str, file_bytes: i
             _waiting_transfers = max(0, _waiting_transfers - 1)
 
 
-async def forward_to_album(client: TelegramClient, event, sender, target_ref=None, media_key=None) -> bool:
+async def forward_to_album(
+    client: TelegramClient,
+    event,
+    sender,
+    target_ref=None,
+    media_key=None,
+    raise_on_write_forbidden: bool = False,
+) -> bool:
     """Ruxsat berilgan kontakt/bot/kanal/guruh mediaini kanalga tezkor uzatadi."""
     msg_obj = getattr(event, "message", None)
     message = msg_obj if hasattr(msg_obj, "id") else event
@@ -978,6 +1020,13 @@ async def forward_to_album(client: TelegramClient, event, sender, target_ref=Non
 
     try:
         target = await resolve_album_target(client, target_ref)
+        if not _can_post_to_target(target):
+            target = await resolve_album_target(client, target_ref, force_refresh=True)
+            if not _can_post_to_target(target):
+                raise TargetWriteForbiddenError(
+                    f"Maqsadli kanalga ({get_entity_display_name(target)}) yozish huquqi yo'q — agent akkauntini kanalda Admin qiling."
+                )
+
         temp_dir = os.path.join(BASE_DIR, "temp_downloads")
         os.makedirs(temp_dir, exist_ok=True)
 
@@ -1006,6 +1055,10 @@ async def forward_to_album(client: TelegramClient, event, sender, target_ref=Non
             except errors.FloodWaitError:
                 raise
             except Exception as err:
+                if _is_write_forbidden_error(err):
+                    raise TargetWriteForbiddenError(
+                        f"Maqsadli kanalga ({get_entity_display_name(target)}) yozish huquqi yo'q — agent akkauntini kanalda Admin qiling."
+                    ) from err
                 forward_err = err
                 if _is_forward_restricted_error(err) and chat_id is not None:
                     _protected_chats.add(chat_id)
@@ -1034,12 +1087,27 @@ async def forward_to_album(client: TelegramClient, event, sender, target_ref=Non
         _, tracker = await _run_tracked_transfer(sender_name, media_kind, file_bytes, "oqim", _protected_runner)
         _record_success(speed_mbps=tracker.get("speed_mbps"))
         return True
+    except TargetWriteForbiddenError as perm_err:
+        if media_key is not None:
+            try:
+                _forwarded_media_keys.remove(media_key)
+            except ValueError:
+                pass
+        logger.error(f"🚫 {perm_err}")
+        if raise_on_write_forbidden:
+            raise
+        return False
     except Exception as e:
         if media_key is not None:
             try:
                 _forwarded_media_keys.remove(media_key)
             except ValueError:
                 pass
+        if _is_write_forbidden_error(e):
+            logger.error(f"🚫 Maqsadli kanalga yozish huquqi yo'q: {e}")
+            if raise_on_write_forbidden:
+                raise TargetWriteForbiddenError(str(e)) from e
+            return False
         cfg_err = load_config(CONFIG_FILE, get_configured_target())
         record_transfer_stat(cfg_err, source_name=sender_name, media_kind=media_kind, is_error=True)
         persist_config(cfg_err, sync_delay=5.0)
@@ -1173,6 +1241,17 @@ async def _run_history_migration(client: TelegramClient, source_chat, media_limi
             pass
 
     try:
+        target = await resolve_album_target(client, force_refresh=True)
+        if not _can_post_to_target(target):
+            t_name = get_entity_display_name(target)
+            t_id = _get_peer_id_safe(target)
+            await _update_status(
+                f"🚫 **{t_name}** (`{t_id}`) kanaliga post joylash huquqingiz yo'q!\n"
+                "Agent ulangan Telegram akkauntingizni kanalda **Admin (Post messages)** qiling "
+                "yoki `agent kanal <ID>` bilan o'zingizning kanalingizni tanlang."
+            )
+            return
+
         logger.info(f"📚 Tarix skanerlash boshlandi: {title} (limit={limit_label})")
         collected_refs = []
         scanned = 0
@@ -1231,8 +1310,12 @@ async def _run_history_migration(client: TelegramClient, source_chat, media_limi
                 ok = False
                 for attempt in range(3):
                     try:
-                        ok = await forward_to_album(client, msg, source_chat, media_key=key)
+                        ok = await forward_to_album(
+                            client, msg, source_chat, media_key=key, raise_on_write_forbidden=True
+                        )
                         break
+                    except TargetWriteForbiddenError:
+                        raise
                     except errors.FloodWaitError as fw:
                         wait_sec = min(max(int(getattr(fw, "seconds", 5) or 5), 1), 600) + 1
                         await asyncio.sleep(wait_sec)
@@ -1262,6 +1345,11 @@ async def _run_history_migration(client: TelegramClient, source_chat, media_limi
             f"✅ **{title}** tarixi yakunlandi!\n"
             f"• Uzatildi: `{job['done']}/{job['total']}`\n"
             f"• Xatolar: `{job['failed']}`"
+        )
+    except TargetWriteForbiddenError as perm_err:
+        await _update_status(
+            f"🚫 **{title}** tarixi to'xtatildi: {perm_err}\n"
+            "Agent ulangan akkauntingizni maqsadli kanalda **Admin (Post messages)** qiling."
         )
     except asyncio.CancelledError:
         await _update_status(
@@ -1540,9 +1628,15 @@ def register_handlers(client: TelegramClient):
             try:
                 entity = await resolve_album_target(client, subarg, force_refresh=True)
                 resolved_id = _get_peer_id_safe(entity)
+                warn = ""
+                if not _can_post_to_target(entity):
+                    warn = (
+                        "\n\n⚠️ **Diqqat:** Agent ulangan akkaunt bu kanalda **Admin** emas (post joylash huquqi yo'q). "
+                        "Videolar o'tishi uchun kanalda Admin qiling!"
+                    )
                 await respond(
-                    f"✅ Kanal yangilandi: **{get_entity_display_name(entity)}** (`{resolved_id}`)",
-                    delay=6,
+                    f"✅ Kanal yangilandi: **{get_entity_display_name(entity)}** (`{resolved_id}`){warn}",
+                    delay=8,
                 )
             except Exception as e:
                 await respond(f"❌ Kanalni ulashda xatolik: {e}", delay=6)

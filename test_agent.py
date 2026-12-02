@@ -30,12 +30,15 @@ from config_utils import (
 )
 from generate_session import _render_ascii_qr, describe_sent_code_type
 from main import (
+    TargetWriteForbiddenError,
     _active_history_jobs,
     _active_transfers,
     _call_with_flood_wait,
+    _can_post_to_target,
     _forwarded_media_keys,
     _get_peer_id_safe,
     _is_forward_restricted_error,
+    _is_write_forbidden_error,
     _last_transfers,
     _parse_history_args,
     _parse_outgoing_command,
@@ -44,6 +47,7 @@ from main import (
     check_media_type,
     format_queue_report,
     format_stats_report,
+    forward_to_album,
     get_message_media_key,
     health,
     root,
@@ -390,13 +394,17 @@ class TestMediaAndCommandParsing(unittest.TestCase):
             async def send_message(self, target, text):
                 return SimpleNamespace(text=text)
 
-        async def fake_forward(client, event, sender, media_key=None):
+        async def fake_forward(client, event, sender, media_key=None, **_kwargs):
             forwarded_ids.append(event.id)
             return True
 
         source = types.Channel(id=1, title="Kino", photo=types.ChatPhotoEmpty(), date=0)
+        writable_target = types.Channel(
+            id=99, title="Target", photo=types.ChatPhotoEmpty(), date=0, broadcast=True, creator=True
+        )
         _forwarded_media_keys.clear()
-        with patch("main.forward_to_album", side_effect=fake_forward):
+        with patch("main.resolve_album_target", return_value=writable_target), \
+             patch("main.forward_to_album", side_effect=fake_forward):
             asyncio.run(_run_history_migration(FakeHistClient(), source, media_limit=None))
         _forwarded_media_keys.clear()
 
@@ -420,6 +428,43 @@ class TestMediaAndCommandParsing(unittest.TestCase):
         self.assertEqual(res, "ok")
         self.assertEqual(attempts[0], 2)
         sleep_mock.assert_awaited_once_with(4)
+
+    def test_write_forbidden_and_admin_permission_guard(self):
+        import asyncio
+        from unittest.mock import AsyncMock, patch
+        from telethon import errors, types
+
+        self.assertTrue(_is_write_forbidden_error(errors.ChatWriteForbiddenError(request=None)))
+        self.assertTrue(_is_write_forbidden_error(Exception("You can't write in this chat")))
+        self.assertFalse(_is_forward_restricted_error(Exception("You can't write in this chat")))
+
+        ro_ch = types.Channel(
+            id=1122334455, title="Public", photo=types.ChatPhotoEmpty(), date=0, broadcast=True, creator=False
+        )
+        rw_ch = types.Channel(
+            id=1122334455,
+            title="Public",
+            photo=types.ChatPhotoEmpty(),
+            date=0,
+            broadcast=True,
+            admin_rights=types.ChatAdminRights(post_messages=True),
+        )
+        self.assertFalse(_can_post_to_target(ro_ch))
+        self.assertTrue(_can_post_to_target(rw_ch))
+
+        vid_msg = SimpleNamespace(
+            chat_id=-1001, id=9, photo=False, video=True, video_note=False, voice=False, audio=False, gif=False,
+            media=SimpleNamespace(document=SimpleNamespace(id=99, size=500_000_000, mime_type="video/mp4", attributes=[]), photo=None),
+        )
+        source = types.Channel(id=1, title="Kino", photo=types.ChatPhotoEmpty(), date=0)
+
+        with patch("main.resolve_album_target", new=AsyncMock(return_value=ro_ch)), \
+             patch("main._stream_protected_document", new=AsyncMock()) as stream_mock:
+            with self.assertRaises(TargetWriteForbiddenError):
+                asyncio.run(
+                    forward_to_album(SimpleNamespace(), vid_msg, source, raise_on_write_forbidden=True)
+                )
+            stream_mock.assert_not_awaited()
 
 
 if __name__ == "__main__":

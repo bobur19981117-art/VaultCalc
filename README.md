@@ -15,9 +15,12 @@ Barcha maxfiy ma'lumotlar faqat `.env` (lokal) yoki Render Environment Variables
 
 ## Telegram buyruqlari
 
-- `agent ruxsat` — Kontakt yoki bot chatida uzatishga ruxsat berish
-- `agent stop` — Kontakt yoki botdan uzatishni to'xtatish
+- `agent ruxsat` — Kontakt, bot, guruh yoki kanaldan uzatishga ruxsat berish (Saved Messages'da `agent ruxsat @kanal` ham ishlaydi)
+- `agent stop` — Manbadan uzatishni to'xtatish
+- `agent tarix 50` — Avvalgi oxirgi 50 ta mediani eskidan-yangiga ko'chirish (`agent tarix stop` to'xtatadi)
 - `agent uzat` — Reply qilingan media faylni darhol kanalga yuborish
+- `agent statistika` — Bugungi va umumiy statistika (`agent statistika reset` tozalaydi)
+- `agent navbat` — Hozir yuklanayotgan videolar va oxirgi uzatish tezligi
 - `agent jadval` — Ruxsat berilganlar ro'yxatini ko'rish
 - `agent holat` — Shu chatdagi holatni tekshirish
 - `agent kanal <ID|havola>` — Maqsadli kanalni o'zgartirish

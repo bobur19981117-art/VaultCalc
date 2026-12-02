@@ -16,21 +16,31 @@ from telethon.tl.types import (
 
 from config_utils import (
     clear_config_cache,
+    default_config,
     extract_invite_hash,
     find_allowed_entry,
+    format_bytes,
     load_config,
     load_dotenv_file,
     matches_allowed_entry,
     parse_target_ref,
+    record_transfer_stat,
     save_config,
     upsert_env_var,
 )
 from generate_session import _render_ascii_qr, describe_sent_code_type
 from main import (
+    _active_history_jobs,
+    _active_transfers,
+    _get_peer_id_safe,
     _is_forward_restricted_error,
+    _last_transfers,
+    _parse_history_args,
     _parse_outgoing_command,
     _stream_protected_document,
     check_media_type,
+    format_queue_report,
+    format_stats_report,
     get_message_media_key,
     health,
     root,
@@ -274,6 +284,69 @@ class TestMediaAndCommandParsing(unittest.TestCase):
                 _stream_protected_document(CdnFakeClient(), -100123, fake_msg, tmpdir, True, False)
             )
         self.assertFalse(cdn_ok)
+
+    def test_history_args_stats_queue_and_peer_ids(self):
+        import time
+        from datetime import datetime, timezone, timedelta
+        from telethon import types
+
+        self.assertEqual(_parse_history_args("50 @TarjimaHD"), ("run", 50, "@TarjimaHD"))
+        self.assertEqual(_parse_history_args("all @kanal"), ("run", 500, "@kanal"))
+        self.assertEqual(_parse_history_args("9999"), ("run", 500, ""))
+        self.assertEqual(_parse_history_args("stop"), ("stop", 0, ""))
+        self.assertEqual(_parse_outgoing_command("!tarix 30 @bot", False, True), (True, "tarix 30 @bot"))
+        self.assertEqual(_parse_outgoing_command("!stat", True, False), (True, "statistika"))
+        self.assertEqual(_parse_outgoing_command("navbat", False, True), (True, "navbat"))
+
+        ch = types.Channel(id=9876543210, title="Kino", photo=types.ChatPhotoEmpty(), date=0)
+        grp = types.Chat(id=123456, title="Guruh", photo=types.ChatPhotoEmpty(), participants_count=3, date=0, version=0)
+        usr = types.User(id=998877)
+        self.assertEqual(_get_peer_id_safe(ch), -1009876543210)
+        self.assertEqual(_get_peer_id_safe(grp), -123456)
+        self.assertEqual(_get_peer_id_safe(usr), 998877)
+
+        cfg = default_config("-1009876543210")
+        day1 = datetime(2026, 12, 1, 10, 0, tzinfo=timezone(timedelta(hours=5)))
+        day2 = datetime(2026, 12, 2, 10, 0, tzinfo=timezone(timedelta(hours=5)))
+        record_transfer_stat(cfg, "Tarjima HD", "video", 500 * 1024 * 1024, speed_mbps=18.5, now_dt=day1)
+        record_transfer_stat(cfg, "Dost", "photo", 2 * 1024 * 1024, is_view_once=True, now_dt=day1)
+        record_transfer_stat(cfg, "Tarjima HD", "krujok", 5 * 1024 * 1024, now_dt=day2)
+        record_transfer_stat(cfg, "Tarjima HD", "video", is_error=True, now_dt=day2)
+
+        self.assertEqual(cfg["stats"]["today"]["krujoks"], 1)
+        self.assertEqual(cfg["stats"]["today"]["videos"], 0)
+        self.assertEqual(cfg["stats"]["today"]["errors"], 1)
+        self.assertEqual(cfg["stats"]["total"]["videos"], 1)
+        self.assertEqual(cfg["stats"]["total"]["photos"], 1)
+        self.assertEqual(cfg["stats"]["total"]["krujoks"], 1)
+        self.assertEqual(cfg["stats"]["total"]["view_once"], 1)
+        self.assertEqual(format_bytes(1024 * 1024), "1.0 MB")
+
+        report = format_stats_report(cfg)
+        self.assertIn("Tarjima HD", report)
+        self.assertIn("18.5 MB/s", report)
+
+        _active_transfers[999] = {
+            "source": "Secret Kinolar",
+            "media": "video",
+            "size_mb": 393.5,
+            "done_parts": 400,
+            "total_parts": 800,
+            "started_at": time.monotonic() - 10,
+            "mode": "oqim",
+        }
+        _active_history_jobs[-1001] = {"title": "Arxiv", "done": 12, "total": 50, "failed": 0}
+        _last_transfers.append({"source": "Kino", "media": "video", "size_mb": 100.0, "elapsed": 5.0, "speed_mbps": 20.0})
+        try:
+            q_report = format_queue_report()
+            self.assertIn("Secret Kinolar", q_report)
+            self.assertIn("50% (400/800)", q_report)
+            self.assertIn("Arxiv", q_report)
+            self.assertIn("20.0 MB/s", q_report)
+        finally:
+            _active_transfers.pop(999, None)
+            _active_history_jobs.pop(-1001, None)
+            _last_transfers.clear()
 
 
 if __name__ == "__main__":

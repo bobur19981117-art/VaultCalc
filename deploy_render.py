@@ -46,6 +46,39 @@ def _find_service(headers: dict, name: str):
     return None
 
 
+def _merge_remote_allowed_config(headers: dict, service_id: str, album_target: str) -> None:
+    """Render'dagi mavjud ALLOWED_CONTACTS_JSON ni lokal fayl bilan birlashtirib yo'qotilishining oldini oladi."""
+    r = requests.get(f"{RENDER_API_BASE}/services/{service_id}/env-vars", headers=headers, timeout=15)
+    if r.status_code != 200:
+        return
+    remote_raw = None
+    for item in r.json():
+        ev = item.get("envVar", item)
+        if ev.get("key") == "ALLOWED_CONTACTS_JSON":
+            remote_raw = ev.get("value")
+            break
+    if not remote_raw:
+        return
+    try:
+        remote_cfg = json.loads(remote_raw)
+    except Exception:
+        return
+    if not isinstance(remote_cfg, dict):
+        return
+
+    from config_utils import find_allowed_entry, save_config
+
+    local_cfg = load_config(CONFIG_FILE, album_target)
+    remote_users = (remote_cfg.get("album_settings") or {}).get("allowed_users") or []
+    local_users = local_cfg["album_settings"].setdefault("allowed_users", [])
+    for entry in remote_users:
+        if not find_allowed_entry(local_users, user_id=entry.get("id"), username=entry.get("username")):
+            local_users.append(entry)
+    if isinstance(remote_cfg.get("stats"), dict):
+        local_cfg["stats"] = remote_cfg["stats"]
+    save_config(CONFIG_FILE, local_cfg)
+
+
 def _build_env_vars(external_url: str = "", service_id: str = "") -> list:
     api_id = os.environ.get("TELEGRAM_API_ID", "").strip()
     api_hash = os.environ.get("TELEGRAM_API_HASH", "").strip()
@@ -163,6 +196,8 @@ def deploy_to_render(service_name: str, repo_url: str, branch: str, region: str,
         requests.post(f"{RENDER_API_BASE}/services/{service_id}/suspend", headers=headers, timeout=20)
         time.sleep(5)
 
+        album_target = os.environ.get("ALBUM_CHANNEL_ID", "").strip() or os.environ.get("ALBUM_TARGET", "").strip()
+        _merge_remote_allowed_config(headers, service_id, album_target)
         env_vars = _build_env_vars(external_url=service_url, service_id=service_id)
         r_env = requests.put(
             f"{RENDER_API_BASE}/services/{service_id}/env-vars",

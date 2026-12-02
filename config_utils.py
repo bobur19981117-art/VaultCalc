@@ -4,6 +4,9 @@ import json
 import os
 import re
 from copy import deepcopy
+from datetime import datetime, timedelta, timezone
+
+UZ_TZ = timezone(timedelta(hours=5))
 
 INVITE_LINK_RE = re.compile(
     r"^(?:https?://)?(?:t\.me|telegram\.me)/(?:\+|joinchat/)([A-Za-z0-9_-]+)/?$",
@@ -109,6 +112,126 @@ def find_allowed_entry(entries, user_id=None, username=None):
     return None
 
 
+def today_uz_str(now_dt: datetime = None) -> str:
+    """O'zbekiston vaqti (UTC+5) bo'yicha bugungi sana satrini qaytaradi."""
+    dt = now_dt.astimezone(UZ_TZ) if now_dt else datetime.now(UZ_TZ)
+    return dt.strftime("%Y-%m-%d")
+
+
+def empty_stat_bucket() -> dict:
+    """Bitta statistika davri uchun bo'sh hisoblagich yaratadi."""
+    return {
+        "videos": 0,
+        "photos": 0,
+        "krujoks": 0,
+        "view_once": 0,
+        "bytes": 0,
+        "errors": 0,
+    }
+
+
+def format_bytes(num_bytes: int) -> str:
+    """Bayt hajmini o'qilishi qulay KB/MB/GB ko'rinishiga o'giradi."""
+    size = float(max(num_bytes or 0, 0))
+    for unit in ("B", "KB", "MB", "GB", "TB"):
+        if size < 1024.0 or unit == "TB":
+            return f"{size:.1f} {unit}" if unit != "B" else f"{int(size)} B"
+        size /= 1024.0
+    return "0 B"
+
+
+def _normalize_stats_dict(raw_stats) -> dict:
+    today = today_uz_str()
+    base = {
+        "today_date": today,
+        "today": empty_stat_bucket(),
+        "total": empty_stat_bucket(),
+        "by_source": {},
+        "last_speed_mbps": 0.0,
+    }
+    if not isinstance(raw_stats, dict):
+        return base
+
+    base["today_date"] = raw_stats.get("today_date") or today
+    for scope in ("today", "total"):
+        if isinstance(raw_stats.get(scope), dict):
+            for k in base[scope]:
+                base[scope][k] = int(raw_stats[scope].get(k, 0) or 0)
+
+    if base["today_date"] != today:
+        base["today_date"] = today
+        base["today"] = empty_stat_bucket()
+
+    if isinstance(raw_stats.get("by_source"), dict):
+        for src_name, item in raw_stats["by_source"].items():
+            if isinstance(item, dict):
+                base["by_source"][str(src_name)] = {
+                    "count": int(item.get("count", 0) or 0),
+                    "bytes": int(item.get("bytes", 0) or 0),
+                }
+
+    try:
+        base["last_speed_mbps"] = float(raw_stats.get("last_speed_mbps", 0.0) or 0.0)
+    except (TypeError, ValueError):
+        base["last_speed_mbps"] = 0.0
+    return base
+
+
+def record_transfer_stat(
+    cfg: dict,
+    source_name: str,
+    media_kind: str,
+    byte_size: int = 0,
+    is_view_once: bool = False,
+    speed_mbps: float = None,
+    is_error: bool = False,
+    now_dt: datetime = None,
+) -> dict:
+    """Uzatish natijasini kunlik va umumiy statistikaga qo'shadi."""
+    stats = _normalize_stats_dict(cfg.get("stats"))
+    today = today_uz_str(now_dt)
+    if stats["today_date"] != today:
+        stats["today_date"] = today
+        stats["today"] = empty_stat_bucket()
+
+    if is_error:
+        stats["today"]["errors"] += 1
+        stats["total"]["errors"] += 1
+    else:
+        field = {
+            "video": "videos",
+            "photo": "photos",
+            "krujok": "krujoks",
+        }.get(media_kind, "videos")
+
+        size_val = max(int(byte_size or 0), 0)
+        for scope in ("today", "total"):
+            stats[scope][field] += 1
+            stats[scope]["bytes"] += size_val
+            if is_view_once:
+                stats[scope]["view_once"] += 1
+
+        src_key = (source_name or "Noma'lum").strip()[:48] or "Noma'lum"
+        src_entry = stats["by_source"].setdefault(src_key, {"count": 0, "bytes": 0})
+        src_entry["count"] += 1
+        src_entry["bytes"] += size_val
+
+        # Env var ixcham qolishi uchun faqat top 20 ta manbani saqlaymiz
+        if len(stats["by_source"]) > 20:
+            top_items = sorted(
+                stats["by_source"].items(),
+                key=lambda kv: (kv[1]["count"], kv[1]["bytes"]),
+                reverse=True,
+            )[:20]
+            stats["by_source"] = dict(top_items)
+
+        if speed_mbps is not None and speed_mbps > 0:
+            stats["last_speed_mbps"] = round(float(speed_mbps), 1)
+
+    cfg["stats"] = stats
+    return stats
+
+
 def default_config(channel_target=None) -> dict:
     """Boshlang'ich maxfiy ma'lumotlarsiz bo'sh konfiguratsiya yaratadi."""
     parsed = parse_target_ref(channel_target)
@@ -123,11 +246,12 @@ def default_config(channel_target=None) -> dict:
             "allowed_users": [],
             "include_all_allowed": False,
         },
+        "stats": _normalize_stats_dict(None),
     }
 
 
 def _merge_env_contacts(cfg: dict, raw_env_json: str) -> dict:
-    """ALLOWED_CONTACTS_JSON muhit o'zgaruvchisidan kontaktlarni konfiguratsiyaga birlashtiradi."""
+    """ALLOWED_CONTACTS_JSON muhit o'zgaruvchisidan kontakt va statistikani birlashtiradi."""
     try:
         parsed = json.loads(raw_env_json)
     except Exception:
@@ -138,6 +262,8 @@ def _merge_env_contacts(cfg: dict, raw_env_json: str) -> dict:
             cfg["album_settings"].update(parsed["album_settings"])
         if isinstance(parsed.get("allowed_users"), list):
             cfg["allowed_users"] = parsed["allowed_users"]
+        if isinstance(parsed.get("stats"), dict):
+            cfg["stats"] = _normalize_stats_dict(parsed["stats"])
     elif isinstance(parsed, list):
         cfg["album_settings"]["allowed_users"] = parsed
     return cfg
@@ -178,10 +304,12 @@ def load_config(config_file: str, default_target=None) -> dict:
 
     merged = deepcopy(base)
     if isinstance(cfg, dict):
-        merged.update({k: v for k, v in cfg.items() if k != "album_settings"})
+        merged.update({k: v for k, v in cfg.items() if k not in ("album_settings", "stats")})
         album_cfg = cfg.get("album_settings")
         if isinstance(album_cfg, dict):
             merged["album_settings"].update(album_cfg)
+        if isinstance(cfg.get("stats"), dict):
+            merged["stats"] = _normalize_stats_dict(cfg["stats"])
 
     env_target = parse_target_ref(default_target)
     if env_target is not None:

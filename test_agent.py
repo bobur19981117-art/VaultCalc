@@ -32,6 +32,7 @@ from generate_session import _render_ascii_qr, describe_sent_code_type
 from main import (
     _active_history_jobs,
     _active_transfers,
+    _call_with_flood_wait,
     _forwarded_media_keys,
     _get_peer_id_safe,
     _is_forward_restricted_error,
@@ -293,8 +294,9 @@ class TestMediaAndCommandParsing(unittest.TestCase):
         from telethon import types
 
         self.assertEqual(_parse_history_args("50 @TarjimaHD"), ("run", 50, "@TarjimaHD"))
-        self.assertEqual(_parse_history_args("all @kanal"), ("run", 500, "@kanal"))
-        self.assertEqual(_parse_history_args("9999"), ("run", 500, ""))
+        self.assertEqual(_parse_history_args("all @kanal"), ("run", None, "@kanal"))
+        self.assertEqual(_parse_history_args("cheksiz @kanal"), ("run", None, "@kanal"))
+        self.assertEqual(_parse_history_args("9999"), ("run", 9999, ""))
         self.assertEqual(_parse_history_args("stop"), ("stop", 0, ""))
         self.assertEqual(_parse_outgoing_command("!tarix 30 @bot", False, True), (True, "tarix 30 @bot"))
         self.assertEqual(_parse_outgoing_command("!stat", True, False), (True, "statistika"))
@@ -374,10 +376,16 @@ class TestMediaAndCommandParsing(unittest.TestCase):
         newest_first = [new_video, krujok_msg, photo_msg, old_video]
         forwarded_ids = []
 
+        by_id = {m.id: m for m in newest_first}
+
         class FakeHistClient:
-            async def iter_messages(self, entity, limit=100):
-                for m in newest_first[:limit]:
+            async def iter_messages(self, entity, limit=None, wait_time=0):
+                items = newest_first if limit is None else newest_first[:limit]
+                for m in items:
                     yield m
+
+            async def get_messages(self, entity, ids=None):
+                return [by_id.get(i) for i in (ids or [])]
 
             async def send_message(self, target, text):
                 return SimpleNamespace(text=text)
@@ -389,10 +397,29 @@ class TestMediaAndCommandParsing(unittest.TestCase):
         source = types.Channel(id=1, title="Kino", photo=types.ChatPhotoEmpty(), date=0)
         _forwarded_media_keys.clear()
         with patch("main.forward_to_album", side_effect=fake_forward):
-            asyncio.run(_run_history_migration(FakeHistClient(), source, media_limit=10))
+            asyncio.run(_run_history_migration(FakeHistClient(), source, media_limit=None))
         _forwarded_media_keys.clear()
 
         self.assertEqual(forwarded_ids, [3, 4])
+
+    def test_call_with_flood_wait_retries(self):
+        import asyncio
+        from unittest.mock import AsyncMock, patch
+        from telethon import errors
+
+        attempts = [0]
+
+        async def flaky():
+            attempts[0] += 1
+            if attempts[0] == 1:
+                raise errors.FloodWaitError(request=None, capture=3)
+            return "ok"
+
+        with patch("main.asyncio.sleep", new=AsyncMock()) as sleep_mock:
+            res = asyncio.run(_call_with_flood_wait(flaky))
+        self.assertEqual(res, "ok")
+        self.assertEqual(attempts[0], 2)
+        sleep_mock.assert_awaited_once_with(4)
 
 
 if __name__ == "__main__":

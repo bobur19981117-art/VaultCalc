@@ -54,7 +54,7 @@ STREAM_FETCH_WORKERS = 12
 STREAM_UPLOAD_WORKERS = 12
 STREAM_QUEUE_MAXSIZE = 24
 
-_forwarded_media_keys = deque(maxlen=500)
+_forwarded_media_keys = deque(maxlen=20000)
 _transfer_semaphores = {}
 _protected_chats = set()
 _cached_target = {"key": None, "entity": None}
@@ -212,7 +212,7 @@ class _MediaSenderPool:
         dc = await self.client._get_dc(dc_id)
         is_home = dc_id == self.client.session.dc_id
         auth_key = self.client.session.auth_key if is_home else None
-        sender = MTProtoSender(auth_key, loggers=self.client._log)
+        sender = MTProtoSender(auth_key, loggers=self.client._log, auto_reconnect=False)
         await sender.connect(
             self.client._connection(
                 dc.ip_address,
@@ -245,18 +245,17 @@ class _MediaSenderPool:
         existing = self._pools.get(dc_id)
         if existing:
             healthy = [s for s in existing if s.is_connected()]
-            if healthy:
+            if len(healthy) == len(existing):
                 return healthy
 
         async with self._get_lock():
-            existing = self._pools.get(dc_id)
-            if existing:
-                healthy = [s for s in existing if s.is_connected()]
-                if healthy:
-                    return healthy
+            existing = self._pools.get(dc_id) or []
+            healthy = [s for s in existing if s.is_connected()]
+            if len(healthy) >= count:
+                return healthy
 
-            created = []
-            for idx in range(count):
+            created = list(healthy)
+            for idx in range(len(created), count):
                 try:
                     sender = await self._create_aux_sender(dc_id)
                     created.append(sender)
@@ -266,7 +265,8 @@ class _MediaSenderPool:
 
             if created:
                 self._pools[dc_id] = created
-                logger.info(f"⚡ DC {dc_id} uchun {len(created)} ta tezkor media kanali ochildi.")
+                if len(created) > len(healthy):
+                    logger.info(f"⚡ DC {dc_id} uchun {len(created)} ta tezkor media kanali tayyor.")
                 return created
 
         if dc_id == self.client.session.dc_id:
@@ -532,6 +532,19 @@ async def _download_video_thumb(client, message, doc, temp_dir, is_video, is_vid
     return None
 
 
+async def _call_with_flood_wait(coro_factory, max_retries: int = 5):
+    """Telegram FloodWaitError bo'lsa kerakli soniya kutib qayta urinadi."""
+    for attempt in range(max_retries):
+        try:
+            return await coro_factory()
+        except errors.FloodWaitError as fw:
+            if attempt == max_retries - 1:
+                raise
+            wait_sec = min(max(int(getattr(fw, "seconds", 5) or 5), 1), 600) + 1
+            logger.warning(f"⏳ Telegram FloodWait: {wait_sec}s kutilmoqda...")
+            await asyncio.sleep(wait_sec)
+
+
 async def _stream_protected_document(
     client, target, message, temp_dir, is_video, is_video_note, caption=None, tracker=None
 ):
@@ -562,7 +575,7 @@ async def _stream_protected_document(
 
     pool = _get_sender_pool(client)
     dl_state = {"dc_id": info.dc_id or client.session.dc_id, "senders": []}
-    ul_senders = await pool.get_senders(client.session.dc_id, count=SENDER_POOL_SIZE)
+    ul_state = {"senders": await pool.get_senders(client.session.dc_id, count=SENDER_POOL_SIZE)}
     dl_state["senders"] = await pool.get_senders(dl_state["dc_id"], count=SENDER_POOL_SIZE)
 
     ref_lock = asyncio.Lock()
@@ -621,6 +634,8 @@ async def _stream_protected_document(
             except (errors.TimedOutError, asyncio.TimeoutError, ConnectionError):
                 if attempt == 4:
                     raise
+                async with ref_lock:
+                    dl_state["senders"] = await pool.get_senders(dl_state["dc_id"], count=SENDER_POOL_SIZE)
                 await asyncio.sleep(0.5)
         raise RuntimeError(f"GetFileRequest failed at part {part_index}")
 
@@ -629,7 +644,8 @@ async def _stream_protected_document(
             if abort_event.is_set():
                 raise asyncio.CancelledError()
             try:
-                sender = ul_senders[part_index % len(ul_senders)]
+                senders = ul_state["senders"]
+                sender = senders[part_index % len(senders)]
                 if is_big:
                     req = functions.upload.SaveBigFilePartRequest(file_id, part_index, part_count, chunk)
                 else:
@@ -641,6 +657,8 @@ async def _stream_protected_document(
             except (errors.TimedOutError, asyncio.TimeoutError, ConnectionError):
                 if attempt == 4:
                     raise
+                async with ref_lock:
+                    ul_state["senders"] = await pool.get_senders(client.session.dc_id, count=SENDER_POOL_SIZE)
                 await asyncio.sleep(0.5)
         raise RuntimeError(f"SavePart failed at part {part_index}")
 
@@ -695,7 +713,7 @@ async def _stream_protected_document(
     try:
         logger.info(
             f"⚡ Konveyer oqimli uzatish boshlandi: {file_size / (1024 * 1024):.1f} MB "
-            f"({part_count} qism, DL={len(dl_state['senders'])}, UL={len(ul_senders)})"
+            f"({part_count} qism, DL={len(dl_state['senders'])}, UL={len(ul_state['senders'])})"
         )
         dl_count = min(STREAM_FETCH_WORKERS, part_count)
         ul_count = min(STREAM_UPLOAD_WORKERS, part_count)
@@ -721,7 +739,7 @@ async def _stream_protected_document(
         if thumb_path:
             send_kwargs["thumb"] = thumb_path
 
-        await client.send_file(target, input_file, **send_kwargs)
+        await _call_with_flood_wait(lambda: client.send_file(target, input_file, **send_kwargs))
         elapsed = max(time.monotonic() - t0, 0.01)
         speed = (file_size / (1024 * 1024)) / elapsed
         if tracker is not None:
@@ -777,7 +795,7 @@ async def _send_downloaded_media(client, target, message, temp_dir, prefix, is_v
         if thumb_path:
             send_kwargs["thumb"] = thumb_path
 
-        await client.send_file(target, downloaded, **send_kwargs)
+        await _call_with_flood_wait(lambda: client.send_file(target, downloaded, **send_kwargs))
         return True
     finally:
         for path in (downloaded, thumb_path):
@@ -981,10 +999,12 @@ async def forward_to_album(client: TelegramClient, event, sender, target_ref=Non
         forward_err = None
         if not skip_forward:
             try:
-                await client.forward_messages(target, message)
+                await _call_with_flood_wait(lambda: client.forward_messages(target, message))
                 logger.info(f"✅ {sender_name} dan {media_name}{tag} kanalga uzatildi.")
                 _record_success()
                 return True
+            except errors.FloodWaitError:
+                raise
             except Exception as err:
                 forward_err = err
                 if _is_forward_restricted_error(err) and chat_id is not None:
@@ -1114,30 +1134,31 @@ async def _resolve_command_target(client: TelegramClient, event, subarg: str, is
 
 
 def _parse_history_args(subarg: str):
-    """'agent tarix <soni> [chat]' argumentlarini ajratadi."""
+    """'agent tarix [soni|cheksiz] [chat]' argumentlarini ajratadi."""
     tokens = subarg.split() if subarg else []
     if tokens and tokens[0].lower() in ("stop", "toxtat", "to'xtat", "cancel"):
         return "stop", 0, " ".join(tokens[1:]).strip()
 
-    limit = 20
+    limit = 50
     target_tokens = list(tokens)
     if tokens:
         first = tokens[0].lower()
-        if first in ("all", "hammasi", "barchasi"):
-            limit = 500
+        if first in ("all", "hammasi", "barchasi", "cheksiz", "inf"):
+            limit = None
             target_tokens = tokens[1:]
         elif first.isdigit():
-            limit = max(1, min(int(first), 500))
+            limit = max(1, int(first))
             target_tokens = tokens[1:]
     return "run", limit, " ".join(target_tokens).strip()
 
 
-async def _run_history_migration(client: TelegramClient, source_chat, media_limit: int, saved_status_msg=None):
-    """Chat/kanaldagi avvalgi media xabarlarni eskidan-yangiga tartib bilan kanalga ko'chiradi."""
+async def _run_history_migration(client: TelegramClient, source_chat, media_limit, saved_status_msg=None):
+    """Chat/kanaldagi avvalgi barcha videolarni eskidan-yangiga tartib bilan kanalga ko'chiradi."""
     source_id = _get_peer_id_safe(source_chat)
     title = get_entity_display_name(source_chat)
     job = {"title": title, "done": 0, "total": 0, "failed": 0, "task": asyncio.current_task()}
     _active_history_jobs[source_id] = job
+    limit_label = "cheksiz (barcha)" if media_limit is None else f"{media_limit} ta"
 
     async def _update_status(text: str):
         if saved_status_msg is not None:
@@ -1152,63 +1173,91 @@ async def _run_history_migration(client: TelegramClient, source_chat, media_limi
             pass
 
     try:
-        scan_cap = max(media_limit * 15, 1000)
-        collected = []
-        async for msg in client.iter_messages(source_chat, limit=scan_cap):
+        logger.info(f"📚 Tarix skanerlash boshlandi: {title} (limit={limit_label})")
+        collected_refs = []
+        scanned = 0
+        async for msg in client.iter_messages(source_chat, limit=None, wait_time=0.4):
+            scanned += 1
             _, is_video, _, _, _ = check_media_type(msg)
-            if not is_video:
-                continue
-            key = get_message_media_key(msg)
-            if key in _forwarded_media_keys:
-                continue
-            collected.append((msg, key))
-            if len(collected) >= media_limit:
-                break
+            if is_video:
+                key = get_message_media_key(msg)
+                if key not in _forwarded_media_keys:
+                    collected_refs.append((msg.id, key))
+                    if media_limit is not None and len(collected_refs) >= media_limit:
+                        break
+            if saved_status_msg is not None and scanned % 500 == 0:
+                try:
+                    await saved_status_msg.edit(
+                        f"🔍 **{title}** skanerlanmoqda: `{scanned}` xabar tekshirildi, `{len(collected_refs)}` ta video topildi..."
+                    )
+                except Exception:
+                    pass
 
-        if not collected:
-            await _update_status(f"ℹ️ **{title}** chatida ko'chirish uchun yangi video topilmadi.")
+        if not collected_refs:
+            await _update_status(
+                f"ℹ️ **{title}** chatida ko'chirish uchun yangi video topilmadi (`{scanned}` ta xabar tekshirildi)."
+            )
             return
 
-        collected.reverse()
-        job["total"] = len(collected)
+        collected_refs.reverse()
+        job["total"] = len(collected_refs)
+        logger.info(f"📚 {title}: {scanned} xabar tekshirildi, {len(collected_refs)} ta video ko'chirilmoqda.")
         if saved_status_msg is not None:
             try:
                 await saved_status_msg.edit(
-                    f"📚 **{title}** tarixidan `{len(collected)}` ta video topildi. Eskidan-yangiga uzatish boshlandi..."
+                    f"📚 **{title}** tarixidan `{len(collected_refs)}` ta video topildi (`{scanned}` xabardan). Eskidan-yangiga uzatish boshlandi..."
                 )
             except Exception:
                 pass
 
-        for idx, (msg, key) in enumerate(collected, 1):
-            _forwarded_media_keys.append(key)
-            ok = False
-            for attempt in range(3):
-                try:
-                    ok = await forward_to_album(client, msg, source_chat, media_key=key)
-                    break
-                except errors.FloodWaitError as fw:
-                    await asyncio.sleep(fw.seconds + 1)
-                except asyncio.CancelledError:
-                    raise
-                except Exception:
-                    if attempt == 2:
-                        ok = False
-                    await asyncio.sleep(1)
+        progress_step = 10 if job["total"] > 50 else 5
+        processed = 0
+        for start_i in range(0, len(collected_refs), 25):
+            batch = collected_refs[start_i : start_i + 25]
+            batch_ids = [mid for mid, _ in batch]
+            fresh_msgs = await _call_with_flood_wait(
+                lambda: client.get_messages(source_chat, ids=batch_ids)
+            )
+            if not isinstance(fresh_msgs, list):
+                fresh_msgs = [fresh_msgs]
 
-            if ok:
-                job["done"] += 1
-            else:
-                job["failed"] += 1
+            for (mid, key), msg in zip(batch, fresh_msgs):
+                processed += 1
+                if msg is None:
+                    job["failed"] += 1
+                    continue
 
-            if saved_status_msg is not None and (idx % 5 == 0 or idx == len(collected)):
-                try:
-                    await saved_status_msg.edit(
-                        f"📚 **{title}** tarixi uzatilmoqda: `{job['done']}/{job['total']}` (xato: `{job['failed']}`)"
-                    )
-                except Exception:
-                    pass
-            await asyncio.sleep(0.25)
+                _forwarded_media_keys.append(key)
+                ok = False
+                for attempt in range(3):
+                    try:
+                        ok = await forward_to_album(client, msg, source_chat, media_key=key)
+                        break
+                    except errors.FloodWaitError as fw:
+                        wait_sec = min(max(int(getattr(fw, "seconds", 5) or 5), 1), 600) + 1
+                        await asyncio.sleep(wait_sec)
+                    except asyncio.CancelledError:
+                        raise
+                    except Exception:
+                        if attempt == 2:
+                            ok = False
+                        await asyncio.sleep(1)
 
+                if ok:
+                    job["done"] += 1
+                else:
+                    job["failed"] += 1
+
+                if saved_status_msg is not None and (processed % progress_step == 0 or processed == job["total"]):
+                    try:
+                        await saved_status_msg.edit(
+                            f"📚 **{title}** tarixi uzatilmoqda: `{job['done']}/{job['total']}` (xato: `{job['failed']}`)"
+                        )
+                    except Exception:
+                        pass
+                await asyncio.sleep(0.25)
+
+        logger.info(f"✅ {title} tarixi yakunlandi: {job['done']}/{job['total']} (xato={job['failed']})")
         await _update_status(
             f"✅ **{title}** tarixi yakunlandi!\n"
             f"• Uzatildi: `{job['done']}/{job['total']}`\n"
@@ -1442,14 +1491,15 @@ def register_handlers(client: TelegramClient):
                 return
 
             title = get_entity_display_name(source_chat)
+            limit_desc = "barcha (cheksiz)" if limit is None else f"oxirgi `{limit}` ta"
             if is_saved:
-                await event.edit(f"⏳ **{title}** dan oxirgi `{limit}` ta video qidirilmoqda...")
+                await event.edit(f"⏳ **{title}** dan {limit_desc} video qidirilmoqda...")
                 status_msg = event
             else:
                 status_msg = await client.send_message(
-                    "me", f"⏳ **{title}** dan oxirgi `{limit}` ta video qidirilmoqda..."
+                    "me", f"⏳ **{title}** dan {limit_desc} video qidirilmoqda..."
                 )
-                await respond(f"📚 **{title}** tarixi (`{limit}` ta video) boshlandi — hisobot Saved Messages'da.", delay=4)
+                await respond(f"📚 **{title}** tarixi ({limit_desc} video) boshlandi — hisobot Saved Messages'da.", delay=4)
 
             asyncio.create_task(_run_history_migration(client, source_chat, limit, saved_status_msg=status_msg))
 
@@ -1545,7 +1595,7 @@ def register_handlers(client: TelegramClient):
                 "📱 **USERBOT AGENT 2 — BUYRUQLAR:**\n\n"
                 "• `agent ruxsat` — Chat/bot/guruh/kanalga ruxsat berish (Saved'da: `agent ruxsat @kanal`)\n"
                 "• `agent stop` — Manbadan uzatishni to'xtatish\n"
-                "• `agent tarix 50` — Avvalgi oxirgi 50 ta videoni ko'chirish (`agent tarix stop` to'xtatadi)\n"
+                "• `agent tarix 1000` / `agent tarix cheksiz` — Avvalgi barcha videolarni ko'chirish (`agent tarix stop` to'xtatadi)\n"
                 "• `agent uzat` — Reply qilingan video/rasmni darhol kanalga uzatish\n"
                 "• `agent statistika` — Bugungi va umumiy statistika (`reset` tozalaydi)\n"
                 "• `agent navbat` — Hozir yuklanayotgan videolar va tezlik\n"

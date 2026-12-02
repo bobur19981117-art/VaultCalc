@@ -17,7 +17,7 @@ Barcha maxfiy ma'lumotlar faqat `.env` (lokal) yoki Render Environment Variables
 
 - `agent ruxsat` — Kontakt, bot, guruh yoki kanaldan uzatishga ruxsat berish (Saved Messages'da `agent ruxsat @kanal` ham ishlaydi)
 - `agent stop` — Manbadan uzatishni to'xtatish
-- `agent tarix 50` — Avvalgi oxirgi 50 ta videoni eskidan-yangiga ko'chirish (`agent tarix stop` to'xtatadi)
+- `agent tarix 1000` / `agent tarix cheksiz` — Avvalgi oxirgi N ta yoki barcha videolarni eskidan-yangiga ko'chirish (`agent tarix stop` to'xtatadi)
 - `agent uzat` — Reply qilingan media faylni darhol kanalga yuborish
 - `agent statistika` — Bugungi va umumiy statistika (`agent statistika reset` tozalaydi)
 - `agent navbat` — Hozir yuklanayotgan videolar va oxirgi uzatish tezligi

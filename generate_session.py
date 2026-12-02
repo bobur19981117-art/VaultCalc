@@ -1,4 +1,4 @@
-"""Telegram StringSession yaratish va maqsadli kanalni tekshirish yordamchisi."""
+"""Telegram StringSession yaratish (QR kod va Telefon/Kod) va kanalni tekshirish yordamchisi."""
 
 import argparse
 import asyncio
@@ -7,7 +7,8 @@ import json
 import os
 import sys
 
-from telethon import TelegramClient, errors, utils
+import qrcode
+from telethon import TelegramClient, errors, functions, utils
 from telethon.sessions import StringSession
 
 from config_utils import load_config, load_dotenv_file, save_config, upsert_env_var
@@ -23,6 +24,49 @@ from main import (
 
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 PENDING_AUTH_FILE = os.path.join(BASE_DIR, ".pending_auth.json")
+
+
+def describe_sent_code_type(sent_type) -> str:
+    """Telegram yuborgan tasdiqlash kodi turini tushunarli o'zbekcha matnga o'giradi."""
+    name = getattr(type(sent_type), "__name__", str(sent_type))
+    mapping = {
+        "SentCodeTypeApp": (
+            "📱 Telegram ilovasi ichidagi rasmiy 'Telegram' chatiga yuborildi (SMS emas!). "
+            "Shu raqam ochiq turgan Telegram ilovasini tekshiring."
+        ),
+        "SentCodeTypeSms": "💬 Oddiy SMS orqali telefon raqamingizga yuborildi.",
+        "SentCodeTypeCall": "📞 Telefon qo'ng'irog'i orqali aytiladi.",
+        "SentCodeTypeFlashCall": "📞 Kiruvchi qo'ng'iroq raqamining oxirgi raqamlari orqali.",
+        "SentCodeTypeMissedCall": "📞 O'tkazib yuborilgan qo'ng'iroq raqami orqali.",
+        "SentCodeTypeEmailCode": "📧 Bog'langan email manzilga yuborildi.",
+        "SentCodeTypeSetUpEmailRequired": "⚠️ Telegram login uchun avval email tasdiqlash talab qilmoqda.",
+        "SentCodeTypeFragmentSms": "💎 Fragment/anonim raqam xabariga yuborildi.",
+    }
+    return mapping.get(name, f"ℹ️ Yuborish turi: {name}")
+
+
+def _render_ascii_qr(url: str) -> str:
+    """Terminalda ko'rinadigan ixcham ASCII QR kod tayyorlaydi."""
+    qr = qrcode.QRCode(border=1)
+    qr.add_data(url)
+    qr.make(fit=True)
+    lines = []
+    matrix = qr.get_matrix()
+    for r in range(0, len(matrix), 2):
+        top = matrix[r]
+        bottom = matrix[r + 1] if r + 1 < len(matrix) else [False] * len(top)
+        row_chars = []
+        for t, b in zip(top, bottom):
+            if t and b:
+                row_chars.append("█")
+            elif t and not b:
+                row_chars.append("▀")
+            elif not t and b:
+                row_chars.append("▄")
+            else:
+                row_chars.append(" ")
+        lines.append("".join(row_chars))
+    return "\n".join(lines)
 
 
 def _save_session_artifacts(session_str: str) -> None:
@@ -56,8 +100,56 @@ async def _verify_target_channel(client: TelegramClient) -> None:
         print(f"⚠️ Kanalni ulashda xatolik: {exc}")
 
 
-async def interactive_login(print_session: bool = False) -> int:
-    """Terminalda telefon raqam va kod so'rab yangi StringSession yaratadi."""
+async def _finalize_login(client: TelegramClient, print_session: bool = False) -> int:
+    """Avtorizatsiyadan keyin sessiyani saqlaydi va kanalni tekshiradi."""
+    me = await client.get_me()
+    session_str = client.session.save()
+    _save_session_artifacts(session_str)
+    print(f"✅ Muvaffaqiyatli kirdi: {get_entity_display_name(me)} (id={me.id})")
+    await _verify_target_channel(client)
+    print(f"💾 Sessiya saqlandi: {SESSION_SECRET_FILE} va .env")
+    if print_session:
+        print(f"STRING_SESSION={session_str}")
+    return 0
+
+
+async def qr_login_flow(print_session: bool = False) -> int:
+    """Telegram QR kod orqali (SMS/kodsiz) ulanish."""
+    load_dotenv_file(ENV_FILE)
+    api_id, api_hash = get_telegram_credentials()
+
+    client = TelegramClient(StringSession(), api_id, api_hash)
+    await client.connect()
+    try:
+        if await client.is_user_authorized():
+            return await _finalize_login(client, print_session=print_session)
+
+        print("\n📷 QR KOD ORQALI KIRISH (SMS/Kod shart emas):")
+        print("1. Kerakli Telegram akkauntda: Sozlamalar -> Qurilmalar -> Qurilma ulash")
+        print("2. Pastdagi QR kodni skanerlang:\n")
+
+        for attempt in range(4):
+            qr_login = await client.qr_login()
+            print(_render_ascii_qr(qr_login.url))
+            print(f"\n🔗 Yoki havola (30s amal qiladi, urinish {attempt + 1}/4): {qr_login.url}")
+            try:
+                await qr_login.wait(timeout=30)
+                return await _finalize_login(client, print_session=print_session)
+            except asyncio.TimeoutError:
+                print("\n⏳ QR kod vaqti tugadi, yangisi chiqarilmoqda...\n")
+            except errors.SessionPasswordNeededError:
+                pw = getpass.getpass("🔒 Ikki bosqichli parol (2FA) ni kiriting: ")
+                await client.sign_in(password=pw)
+                return await _finalize_login(client, print_session=print_session)
+
+        print("❌ QR kod orqali ulanish vaqti tugadi.")
+        return 1
+    finally:
+        await client.disconnect()
+
+
+async def phone_login_flow(print_session: bool = False) -> int:
+    """Telefon raqami, batafsil kod diagnostikasi va qayta yuborish bilan kirish."""
     load_dotenv_file(ENV_FILE)
     api_id, api_hash = get_telegram_credentials()
 
@@ -65,26 +157,65 @@ async def interactive_login(print_session: bool = False) -> int:
     await client.connect()
     try:
         if not await client.is_user_authorized():
-            phone = input("📱 Telegram telefon raqamingiz (+998...): ").strip()
-            sent = await client.send_code_request(phone)
-            code = input("🔑 Telegram'ga kelgan kodni kiriting: ").strip()
+            phone = input("📱 Telegram telefon raqamingiz (+7... / +998...): ").strip().replace(" ", "")
             try:
-                await client.sign_in(phone=phone, code=code, phone_code_hash=sent.phone_code_hash)
-            except errors.SessionPasswordNeededError:
-                pw = getpass.getpass("🔒 Ikki bosqichli parol (2FA) ni kiriting: ")
-                await client.sign_in(password=pw)
+                sent = await client.send_code_request(phone)
+            except errors.FloodWaitError as e:
+                print(f"⏳ Telegram vaqtincha cheklov qo'ydi: {e.seconds} soniya kuting (--qr usulini sinang).")
+                return 1
+            except errors.PhoneNumberInvalidError:
+                print("❌ Telefon raqami noto'g'ri formatda.")
+                return 1
 
-        me = await client.get_me()
-        session_str = client.session.save()
-        _save_session_artifacts(session_str)
-        print(f"✅ Muvaffaqiyatli kirdi: {get_entity_display_name(me)} (id={me.id})")
-        await _verify_target_channel(client)
-        print(f"💾 Sessiya saqlandi: {SESSION_SECRET_FILE} va .env")
-        if print_session:
-            print(f"STRING_SESSION={session_str}")
-        return 0
+            print(describe_sent_code_type(sent.type))
+            if getattr(sent, "next_type", None):
+                print(
+                    f"↪️ Keyingi zaxira usul: {getattr(type(sent.next_type), '__name__', sent.next_type)} "
+                    "(qayta yuborish uchun 'r' yozing)"
+                )
+
+            while True:
+                raw_code = input("🔑 Kodni kiriting (yoki qayta yuborish uchun 'r'): ").strip()
+                if raw_code.lower() in ("r", "resend", "qayta", "sms"):
+                    try:
+                        sent = await client(functions.auth.ResendCodeRequest(phone, sent.phone_code_hash))
+                        print("🔄 Qayta so'rov yuborildi:", describe_sent_code_type(sent.type))
+                    except errors.FloodWaitError as e:
+                        print(f"⏳ {e.seconds} soniya kutish kerak.")
+                    except Exception as e:
+                        print(f"⚠️ Qayta yuborib bo'lmadi: {e}")
+                        print("💡 Maslahat: Bu raqam avval rasmiy Telegram ilovasida ochilgan bo'lishi kerak, yoki '--qr' bilan kiring.")
+                    continue
+
+                code = raw_code.replace(" ", "")
+                if not code:
+                    continue
+                try:
+                    await client.sign_in(phone=phone, code=code, phone_code_hash=sent.phone_code_hash)
+                    break
+                except errors.PhoneCodeInvalidError:
+                    print("❌ Kod noto'g'ri, qayta tekshirib kiriting.")
+                except errors.PhoneCodeExpiredError:
+                    print("⌛ Kod eskirgan. Qayta yuborish uchun 'r' bosing.")
+                except errors.SessionPasswordNeededError:
+                    pw = getpass.getpass("🔒 Ikki bosqichli parol (2FA) ni kiriting: ")
+                    await client.sign_in(password=pw)
+                    break
+
+        return await _finalize_login(client, print_session=print_session)
     finally:
         await client.disconnect()
+
+
+async def interactive_menu(print_session: bool = False) -> int:
+    """Foydalanuvchiga QR yoki Telefon orqali kirishni tanlash imkonini beradi."""
+    print("\n🔐 USERBOT AGENT 2 — TELEGRAM SESSIYA YARATISH")
+    print("1) 📷 QR kod orqali kirish (Tavsiya: SMS kelmasa shu usul ishlaydi)")
+    print("2) 📱 Telefon raqami va kod orqali kirish")
+    choice = input("Tanlang [1/2] (standart 1): ").strip()
+    if choice == "2":
+        return await phone_login_flow(print_session=print_session)
+    return await qr_login_flow(print_session=print_session)
 
 
 async def send_code_step(phone: str) -> int:
@@ -107,6 +238,7 @@ async def send_code_step(phone: str) -> int:
         except OSError:
             pass
         print(f"📩 Tasdiqlash kodi yuborildi: {phone}")
+        print(describe_sent_code_type(sent.type))
         return 0
     finally:
         await client.disconnect()
@@ -138,23 +270,19 @@ async def sign_in_step(code: str, password: str = "") -> int:
                 return 2
             await client.sign_in(password=password)
 
-        me = await client.get_me()
-        session_str = client.session.save()
-        _save_session_artifacts(session_str)
         try:
             os.remove(PENDING_AUTH_FILE)
         except OSError:
             pass
-        print(f"✅ Muvaffaqiyatli kirdi: {get_entity_display_name(me)} (id={me.id})")
-        await _verify_target_channel(client)
-        print(f"💾 Sessiya saqlandi: {SESSION_SECRET_FILE} va .env")
-        return 0
+        return await _finalize_login(client)
     finally:
         await client.disconnect()
 
 
 def main():
     parser = argparse.ArgumentParser(description="Userbot Agent 2 StringSession yaratuvchi")
+    parser.add_argument("--qr", action="store_true", help="QR kod orqali kirish (SMS shart emas)")
+    parser.add_argument("--phone", action="store_true", help="Telefon raqami va kod orqali kirish")
     parser.add_argument("--send-code", help="Telefon raqamga Telegram tasdiqlash kodini yuborish")
     parser.add_argument("--code", help="Telegram'dan kelgan tasdiqlash kodi")
     parser.add_argument("--password", default="", help="Ixtiyoriy 2FA paroli")
@@ -165,7 +293,11 @@ def main():
         raise SystemExit(asyncio.run(send_code_step(args.send_code)))
     if args.code:
         raise SystemExit(asyncio.run(sign_in_step(args.code, args.password)))
-    raise SystemExit(asyncio.run(interactive_login(print_session=args.print_session)))
+    if args.qr:
+        raise SystemExit(asyncio.run(qr_login_flow(print_session=args.print_session)))
+    if args.phone:
+        raise SystemExit(asyncio.run(phone_login_flow(print_session=args.print_session)))
+    raise SystemExit(asyncio.run(interactive_menu(print_session=args.print_session)))
 
 
 if __name__ == "__main__":

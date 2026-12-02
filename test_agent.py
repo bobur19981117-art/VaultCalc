@@ -11,6 +11,7 @@ from telethon.tl.types import (
     DocumentAttributeFilename,
     DocumentAttributeSticker,
     DocumentAttributeVideo,
+    auth as auth_types,
 )
 
 from config_utils import (
@@ -22,6 +23,7 @@ from config_utils import (
     parse_target_ref,
     upsert_env_var,
 )
+from generate_session import _render_ascii_qr, describe_sent_code_type
 from main import _parse_outgoing_command, check_media_type, get_message_media_key, health, root
 
 
@@ -170,6 +172,14 @@ class TestMediaAndCommandParsing(unittest.TestCase):
         health_res = asyncio.run(health(req))
         self.assertEqual(health_res.status_code, 200)
         self.assertEqual(json.loads(health_res.body.decode("utf-8"))["status"], "ok")
+
+    def test_session_helper_formatting(self):
+        app_msg = describe_sent_code_type(auth_types.SentCodeTypeApp(length=5))
+        self.assertIn("Telegram", app_msg)
+        sms_msg = describe_sent_code_type(auth_types.SentCodeTypeSms(length=5))
+        self.assertIn("SMS", sms_msg)
+        qr_art = _render_ascii_qr("tg://login?token=test_token_123")
+        self.assertTrue(len(qr_art.splitlines()) >= 5)
 
 
 if __name__ == "__main__":

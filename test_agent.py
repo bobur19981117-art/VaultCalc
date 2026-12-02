@@ -32,11 +32,13 @@ from generate_session import _render_ascii_qr, describe_sent_code_type
 from main import (
     _active_history_jobs,
     _active_transfers,
+    _forwarded_media_keys,
     _get_peer_id_safe,
     _is_forward_restricted_error,
     _last_transfers,
     _parse_history_args,
     _parse_outgoing_command,
+    _run_history_migration,
     _stream_protected_document,
     check_media_type,
     format_queue_report,
@@ -347,6 +349,50 @@ class TestMediaAndCommandParsing(unittest.TestCase):
             _active_transfers.pop(999, None)
             _active_history_jobs.pop(-1001, None)
             _last_transfers.clear()
+
+    def test_history_migration_forwards_only_videos_oldest_first(self):
+        import asyncio
+        from unittest.mock import patch
+        from telethon import types
+
+        photo_msg = SimpleNamespace(
+            chat_id=-1001, id=1, photo=True, video=False, video_note=False, voice=False, audio=False, gif=False,
+            media=SimpleNamespace(photo=SimpleNamespace(id=11), document=None),
+        )
+        krujok_msg = SimpleNamespace(
+            chat_id=-1001, id=2, photo=False, video=False, video_note=True, voice=False, audio=False, gif=False,
+            media=SimpleNamespace(document=SimpleNamespace(id=22, mime_type="video/mp4", attributes=[]), photo=None),
+        )
+        old_video = SimpleNamespace(
+            chat_id=-1001, id=3, photo=False, video=True, video_note=False, voice=False, audio=False, gif=False,
+            media=SimpleNamespace(document=SimpleNamespace(id=33, mime_type="video/mp4", attributes=[]), photo=None),
+        )
+        new_video = SimpleNamespace(
+            chat_id=-1001, id=4, photo=False, video=True, video_note=False, voice=False, audio=False, gif=False,
+            media=SimpleNamespace(document=SimpleNamespace(id=44, mime_type="video/mp4", attributes=[]), photo=None),
+        )
+        newest_first = [new_video, krujok_msg, photo_msg, old_video]
+        forwarded_ids = []
+
+        class FakeHistClient:
+            async def iter_messages(self, entity, limit=100):
+                for m in newest_first[:limit]:
+                    yield m
+
+            async def send_message(self, target, text):
+                return SimpleNamespace(text=text)
+
+        async def fake_forward(client, event, sender, media_key=None):
+            forwarded_ids.append(event.id)
+            return True
+
+        source = types.Channel(id=1, title="Kino", photo=types.ChatPhotoEmpty(), date=0)
+        _forwarded_media_keys.clear()
+        with patch("main.forward_to_album", side_effect=fake_forward):
+            asyncio.run(_run_history_migration(FakeHistClient(), source, media_limit=10))
+        _forwarded_media_keys.clear()
+
+        self.assertEqual(forwarded_ids, [3, 4])
 
 
 if __name__ == "__main__":

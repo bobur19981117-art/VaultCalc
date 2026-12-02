@@ -1152,11 +1152,11 @@ async def _run_history_migration(client: TelegramClient, source_chat, media_limi
             pass
 
     try:
-        scan_cap = max(media_limit * 10, 500)
+        scan_cap = max(media_limit * 15, 1000)
         collected = []
         async for msg in client.iter_messages(source_chat, limit=scan_cap):
-            is_photo, is_video, is_video_note, _, _ = check_media_type(msg)
-            if not (is_photo or is_video or is_video_note):
+            _, is_video, _, _, _ = check_media_type(msg)
+            if not is_video:
                 continue
             key = get_message_media_key(msg)
             if key in _forwarded_media_keys:
@@ -1166,7 +1166,7 @@ async def _run_history_migration(client: TelegramClient, source_chat, media_limi
                 break
 
         if not collected:
-            await _update_status(f"ℹ️ **{title}** chatida ko'chirish uchun yangi rasm/video topilmadi.")
+            await _update_status(f"ℹ️ **{title}** chatida ko'chirish uchun yangi video topilmadi.")
             return
 
         collected.reverse()
@@ -1174,7 +1174,7 @@ async def _run_history_migration(client: TelegramClient, source_chat, media_limi
         if saved_status_msg is not None:
             try:
                 await saved_status_msg.edit(
-                    f"📚 **{title}** tarixidan `{len(collected)}` ta media topildi. Eskidan-yangiga uzatish boshlandi..."
+                    f"📚 **{title}** tarixidan `{len(collected)}` ta video topildi. Eskidan-yangiga uzatish boshlandi..."
                 )
             except Exception:
                 pass
@@ -1443,13 +1443,13 @@ def register_handlers(client: TelegramClient):
 
             title = get_entity_display_name(source_chat)
             if is_saved:
-                await event.edit(f"⏳ **{title}** dan oxirgi `{limit}` ta media qidirilmoqda...")
+                await event.edit(f"⏳ **{title}** dan oxirgi `{limit}` ta video qidirilmoqda...")
                 status_msg = event
             else:
                 status_msg = await client.send_message(
-                    "me", f"⏳ **{title}** dan oxirgi `{limit}` ta media qidirilmoqda..."
+                    "me", f"⏳ **{title}** dan oxirgi `{limit}` ta video qidirilmoqda..."
                 )
-                await respond(f"📚 **{title}** tarixi (`{limit}` ta media) boshlandi — hisobot Saved Messages'da.", delay=4)
+                await respond(f"📚 **{title}** tarixi (`{limit}` ta video) boshlandi — hisobot Saved Messages'da.", delay=4)
 
             asyncio.create_task(_run_history_migration(client, source_chat, limit, saved_status_msg=status_msg))
 
@@ -1545,7 +1545,7 @@ def register_handlers(client: TelegramClient):
                 "📱 **USERBOT AGENT 2 — BUYRUQLAR:**\n\n"
                 "• `agent ruxsat` — Chat/bot/guruh/kanalga ruxsat berish (Saved'da: `agent ruxsat @kanal`)\n"
                 "• `agent stop` — Manbadan uzatishni to'xtatish\n"
-                "• `agent tarix 50` — Avvalgi oxirgi 50 ta mediani ko'chirish (`agent tarix stop` to'xtatadi)\n"
+                "• `agent tarix 50` — Avvalgi oxirgi 50 ta videoni ko'chirish (`agent tarix stop` to'xtatadi)\n"
                 "• `agent uzat` — Reply qilingan video/rasmni darhol kanalga uzatish\n"
                 "• `agent statistika` — Bugungi va umumiy statistika (`reset` tozalaydi)\n"
                 "• `agent navbat` — Hozir yuklanayotgan videolar va tezlik\n"
